@@ -1,4 +1,4 @@
-﻿"""Blender side of the bounce engine: renders a baked scene (JSON from core/anim.py Scene.bake) to PNG frames.
+"""Blender side of the bounce engine: renders a baked scene (JSON from core/anim.py Scene.bake) to PNG frames.
 
     blender -b --python bounce/render/blender_render.py -- <bake.json> <outdir> [--res 540x960] [--samples 16]
             [--frames a-b] [--blur 0.5] [--dof 0] [--quality auto|preview|final] [--look day|night|interior]
@@ -57,7 +57,8 @@ LOOK = bsets.look_for(SET_NAME, opt("--look", None) or data.get("look"))
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
-scene.render.engine = "BLENDER_EEVEE"
+_engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+scene.render.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in _engines else "BLENDER_EEVEE"
 scene.render.resolution_x, scene.render.resolution_y = RES
 scene.render.resolution_percentage = 100
 scene.render.fps = data["fps"]
@@ -118,6 +119,11 @@ rigs = {}
 for name, avatar in data["actors"].items():
     cdir = os.path.join(ROOT, "assets", "avatars_classic", avatar)      # real catalogue shirts/pants
     adir = cdir if os.path.isdir(cdir) and not os.environ.get("PAINTED") else os.path.join(ROOT, "assets", "avatars", avatar)
+    if not os.path.isfile(os.path.join(adir, "avatar.json")):
+        for cand in (os.path.join(ROOT, "assets", "avatars", avatar), os.path.join(ROOT, avatar), avatar):
+            if os.path.isfile(os.path.join(cand, "avatar.json")):
+                adir = cand
+                break
     rig = rbx_import.import_avatar(adir, name)
     rig["root"].rotation_mode = "XYZ"
     rigs[name] = rig
@@ -165,7 +171,17 @@ def _hand_item(kind, arm):
 
 
 for aname, items in (data.get("held") or {}).items():
-    arm = rigs[aname]["parts"].get("Right Arm")
+    rig = rigs[aname]
+    arm = rig["parts"].get("Right Arm")
+    if arm is None:
+        hand = rig["parts"].get("RightHand")
+        if hand is not None:
+            arm = bpy.data.objects.new(f"{aname}_hand_grip", None)
+            scene.collection.objects.link(arm)
+            arm.parent = hand
+            arm.location = (0, 0, 0.85)
+        else:
+            arm = rig["parts"].get("RightLowerArm") or rig["parts"].get("RightUpperArm")
     if arm is None:
         continue
     for kind, t0, t1 in items:
@@ -173,10 +189,14 @@ for aname, items in (data.get("held") or {}).items():
 
 for aname, rig in rigs.items():
     if any("girth" in fr["actors"].get(aname, {}) for fr in frames[:: max(1, len(frames) // 40)] + frames[-1:]):
-        tor = rig["parts"]["Torso"]
+        tname = "Torso" if "Torso" in rig["parts"] else "UpperTorso"
+        tor = rig["parts"].get(tname)
+        j = rig["joints"].get(tname)
+        if tor is None or j is None:
+            continue
         shell = bpy.data.objects.new(tor.name + "_belly", tor.data)      # same mesh + shirt texture, widened
         scene.collection.objects.link(shell)
-        shell.parent = rig["joints"]["Torso"]
+        shell.parent = j
         shell.location = tor.location
         shell.rotation_euler = tor.rotation_euler
         shell.hide_render = True
@@ -203,8 +223,15 @@ def _bug_kit(aname, rig):
         p.use_smooth = True
     me.materials.append(spot_m)
     spots = []
-    plan = [("Left Arm", 0.00, 0.40, 8), ("Torso", 0.25, 0.70, 10), ("Right Arm", 0.40, 0.80, 7),
-            ("Left Leg", 0.50, 0.85, 5), ("Right Leg", 0.55, 0.90, 5), ("Head", 0.70, 1.00, 6)]
+    if "Torso" in rig["parts"]:
+        plan = [("Left Arm", 0.00, 0.40, 8), ("Torso", 0.25, 0.70, 10), ("Right Arm", 0.40, 0.80, 7),
+                ("Left Leg", 0.50, 0.85, 5), ("Right Leg", 0.55, 0.90, 5), ("Head", 0.70, 1.00, 6)]
+    else:
+        plan = [("LeftUpperArm", 0.00, 0.30, 5), ("LeftLowerArm", 0.15, 0.42, 4),
+                ("LowerTorso", 0.25, 0.62, 6), ("UpperTorso", 0.32, 0.72, 7),
+                ("RightUpperArm", 0.40, 0.76, 5), ("RightLowerArm", 0.50, 0.84, 4),
+                ("LeftUpperLeg", 0.50, 0.85, 4), ("RightUpperLeg", 0.55, 0.90, 4),
+                ("Head", 0.70, 1.00, 6)]
     for part, u0, u1, n in plan:
         ob = rig["parts"].get(part)
         if ob is None:
@@ -270,7 +297,7 @@ def _bug_kit(aname, rig):
             for o in (st, tp):
                 o.hide_render = True
             ant.append((piv, [st, tp]))
-    tor = rig["parts"].get("Torso")
+    tor = rig["parts"].get("Torso") or rig["parts"].get("UpperTorso")
     wings = []
     if tor is not None:
         bb = [_V(c) for c in tor.bound_box]
@@ -399,11 +426,14 @@ def _ground_z(x, y):
 # face swaps: one image node per head material, swapped by a frame handler
 face_nodes = {}
 for name, rig in rigs.items():
-    head = rig["parts"]["Head"]
+    head = rig["parts"].get("Head")
+    if head is None:
+        continue
     for slot in head.material_slots:
-        for n in slot.material.node_tree.nodes:
-            if n.type == "TEX_IMAGE":
-                face_nodes[name] = (n, n.image)
+        if slot.material and slot.material.node_tree:
+            for n in slot.material.node_tree.nodes:
+                if n.type == "TEX_IMAGE":
+                    face_nodes[name] = (n, n.image)
 face_imgs = {}
 
 
@@ -420,11 +450,17 @@ def face_image(fname):
 def build_compositor(lk):
     """Exposure -> bloom (glare) -> to sRGB -> saturation, contrast, lift -> back to linear.
     Grading in display space matches Roblox ColorCorrection (contrast pivots on mid grey)."""
-    ng = bpy.data.node_groups.new("bounce_comp", "CompositorNodeTree")
-    try:
-        ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
-    except Exception:
-        pass
+    use_ng = hasattr(scene, "compositing_node_group")
+    if use_ng:
+        ng = bpy.data.node_groups.new("bounce_comp", "CompositorNodeTree")
+        try:
+            ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        except Exception:
+            pass
+    else:
+        scene.use_nodes = True
+        ng = scene.node_tree
+        ng.nodes.clear()
     N, L = ng.nodes, ng.links.new
     rl = N.new("CompositorNodeRLayers")
     cur = rl.outputs["Image"]
@@ -435,15 +471,22 @@ def build_compositor(lk):
         cur = ex.outputs["Image"]
     if lk.get("bloom"):
         g = N.new("CompositorNodeGlare")
-        g.inputs["Type"].default_value = "Bloom"
-        try:
-            g.inputs["Quality"].default_value = "High" if final else "Medium"
-        except Exception:
-            pass
-        g.inputs["Threshold"].default_value = lk.get("bloom_threshold", 0.9)
-        g.inputs["Smoothness"].default_value = 0.25
-        g.inputs["Strength"].default_value = lk["bloom"]
-        g.inputs["Size"].default_value = lk.get("bloom_size", 0.55)
+        if "Type" in g.inputs:
+            g.inputs["Type"].default_value = "Bloom"
+            try:
+                g.inputs["Quality"].default_value = "High" if final else "Medium"
+            except Exception:
+                pass
+            g.inputs["Threshold"].default_value = lk.get("bloom_threshold", 0.9)
+            g.inputs["Smoothness"].default_value = 0.25
+            g.inputs["Strength"].default_value = lk["bloom"]
+            g.inputs["Size"].default_value = lk.get("bloom_size", 0.55)
+        else:
+            g.glare_type = "BLOOM"
+            g.quality = "HIGH" if final else "MEDIUM"
+            g.threshold = lk.get("bloom_threshold", 0.9)
+            g.size = max(1, min(9, int(round(lk.get("bloom_size", 0.55) * 9))))
+            g.mix = max(-1.0, min(1.0, float(lk["bloom"]) - 1.0))
         L(cur, g.inputs["Image"])
         cur = g.outputs["Image"]
     to = N.new("CompositorNodeConvertColorSpace")
@@ -462,19 +505,31 @@ def build_compositor(lk):
         cur = bc.outputs["Image"]
     lift = lk.get("lift") or (0, 0, 0)
     if any(abs(v) > 1e-4 for v in lift):
-        mx = N.new("ShaderNodeMix")
-        mx.data_type = "RGBA"
-        mx.blend_type = "ADD"
-        mx.inputs[0].default_value = 1.0
-        L(cur, mx.inputs[6])
-        mx.inputs[7].default_value = (lift[0], lift[1], lift[2], 1.0)
-        cur = mx.outputs[2]
+        if use_ng:
+            mx = N.new("ShaderNodeMix")
+            mx.data_type = "RGBA"
+            mx.blend_type = "ADD"
+            mx.inputs[0].default_value = 1.0
+            L(cur, mx.inputs[6])
+            mx.inputs[7].default_value = (lift[0], lift[1], lift[2], 1.0)
+            cur = mx.outputs[2]
+        else:
+            mx = N.new("CompositorNodeMixRGB")
+            mx.blend_type = "ADD"
+            mx.inputs[0].default_value = 1.0
+            L(cur, mx.inputs[1])
+            mx.inputs[2].default_value = (lift[0], lift[1], lift[2], 1.0)
+            cur = mx.outputs["Image"]
     back = N.new("CompositorNodeConvertColorSpace")
     back.from_color_space, back.to_color_space = "sRGB", "Linear Rec.709"
     L(cur, back.inputs["Image"])
-    out = N.new("NodeGroupOutput")
-    L(back.outputs["Image"], out.inputs[0])
-    scene.compositing_node_group = ng
+    if use_ng:
+        out = N.new("NodeGroupOutput")
+        L(back.outputs["Image"], out.inputs[0])
+        scene.compositing_node_group = ng
+    else:
+        out = N.new("CompositorNodeComposite")
+        L(back.outputs["Image"], out.inputs["Image"])
     try:
         scene.render.use_compositing = True
     except Exception:
@@ -557,7 +612,9 @@ for i, fr in enumerate(frames):
         r.hide_render = not st.get("vis", True)
         r.keyframe_insert("hide_render", frame=f)
         for part, e in st["joints"].items():
-            j = rig["joints"][part]
+            j = rig["joints"].get(part)
+            if j is None:
+                continue
             j.rotation_mode = JOINT_ORDER.get(part, "XYZ")
             j.rotation_euler = e
             j.keyframe_insert("rotation_euler", frame=f)

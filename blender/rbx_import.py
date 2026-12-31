@@ -1,4 +1,4 @@
-﻿"""Blender side: build a posable R6 avatar from assets/avatars/<name>/avatar.json.
+"""Blender side: build a posable R6 avatar from assets/avatars/<name>/avatar.json.
 
 Roblox space (x right, y up, -z forward, studs) -> Blender (x, -z, y). 1 stud = 1 unit.
 The avatar faces Blender +Y.
@@ -44,6 +44,14 @@ def _tex_node(nt, path, interpolation="Linear"):
     return node
 
 
+def solid_material(name, color, roughness=0.62):
+    """Plain matte/principled colour material for untextured template or accessory meshes."""
+    mat, nt, bsdf = _principled(name, roughness)
+    c = lin(color)
+    bsdf.inputs["Base Color"].default_value = (c[0], c[1], c[2], 1.0)
+    return mat
+
+
 def body_material(name, tex_path):
     mat, nt, bsdf = _principled(name, 0.62)
     tex = _tex_node(nt, tex_path)
@@ -67,7 +75,7 @@ def head_material(name, face_path, color):
     return mat
 
 
-def accessory_material(name, tex_path, tint):
+def accessory_material(name, tex_path, tint, alpha=False):
     mat, nt, bsdf = _principled(name, 0.7)
     tint = lin(tint)
     if tex_path:
@@ -82,6 +90,8 @@ def accessory_material(name, tex_path, tint):
             nt.links.new(mul.outputs[2], bsdf.inputs["Base Color"])
         else:
             nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        if alpha and "Alpha" in bsdf.inputs:
+            nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
     else:
         bsdf.inputs["Base Color"].default_value = (tint[0], tint[1], tint[2], 1)
     return mat
@@ -99,7 +109,7 @@ def make_mesh(name, g, material, collection):
         p.use_smooth = True
     me.validate()
     me.update()
-    if len(me.vertices) == len(g["normals"]):
+    if len(me.vertices) == len(g.get("normals", [])):
         try:
             me.normals_split_custom_set_from_vertices([conv(n).normalized() for n in g["normals"]])
         except Exception as e:  # keep going with auto normals
@@ -117,8 +127,26 @@ def _empty(name, collection, size=0.3):
     return e
 
 
+def _part_order(parts_dict):
+    """Topological order (parents before children) so multi-level R15 hierarchies build cleanly."""
+    order, seen = [], set()
+
+    def visit(pname):
+        if pname in seen:
+            return
+        par = parts_dict[pname].get("parent")
+        if par is not None and par in parts_dict:
+            visit(par)
+        seen.add(pname)
+        order.append(pname)
+
+    for k in parts_dict:
+        visit(k)
+    return order
+
+
 def import_avatar(avatar_dir, name=None):
-    data = json.load(open(os.path.join(avatar_dir, "avatar.json")))
+    data = json.load(open(os.path.join(avatar_dir, "avatar.json"), encoding="utf-8-sig"))
     name = name or data["name"]
     col = bpy.data.collections.new(name)
     bpy.context.scene.collection.children.link(col)
@@ -128,36 +156,47 @@ def import_avatar(avatar_dir, name=None):
     body_mats = {}
 
     def body_mat_for(tex):
-        if tex not in body_mats:          # R6: one atlas (body.png); R15: one texture per limb (limb_*.png)
-            body_mats[tex] = body_material("%s_%s" % (name, tex[:-4]), os.path.join(avatar_dir, tex))
+        if tex not in body_mats:          # R6: one atlas (body.png); R15: one texture per limb/sheet
+            stem = os.path.splitext(os.path.basename(tex))[0]
+            body_mats[tex] = body_material("%s_%s" % (name, stem), os.path.join(avatar_dir, tex))
         return body_mats[tex]
 
-    # Torso first, then everything hanging off it
-    order = sorted(data["parts"], key=lambda k: data["parts"][k]["parent"] is not None)
-    for pname in order:
+    # Build parents before children (works for both 1-level R6 and 3-4-level R15 chains)
+    for pname in _part_order(data["parts"]):
         p = data["parts"][pname]
-        if p["texture"] == "body.png" or p["texture"].startswith("limb_"):
-            mat = body_mat_for(p["texture"])
+        tex = p.get("texture")
+        if pname == "Head" and tex:
+            mat = head_material(name + "_head", os.path.join(avatar_dir, tex), p.get("color", [0.7, 0.7, 0.7]))
+        elif tex:
+            mat = body_mat_for(tex)
         else:
-            mat = head_material(name + "_head", os.path.join(avatar_dir, p["texture"]), p["color"])
+            mat = solid_material("%s_%s" % (name, pname), p.get("color", [0.7, 0.7, 0.7]))
         joint = _empty("%s_%s_joint" % (name, pname), col)
         ob = make_mesh("%s_%s" % (name, pname), p, mat, col)
         if p["parent"] is None:
             joint.parent = root
-            joint.location = conv(p["center"]) + Vector((0, 0, 3.0))   # torso centre is 3 studs above the feet
+            joint.location = conv(p["pivot"]) + Vector((0, 0, 3.0))   # torso/root origin sits relative to soles at z=-3
             ob.parent = joint
+            ob.location = conv(p["center"]) - conv(p["pivot"])
         else:
+            par_center = conv(data["parts"][p["parent"]]["center"])
             joint.parent = parts[p["parent"]]
-            joint.location = conv(p["pivot"])
+            joint.location = conv(p["pivot"]) - par_center
             ob.parent = joint
             ob.location = conv(p["center"]) - conv(p["pivot"])
         parts[pname], joints[pname] = ob, joint
 
-    for a in data["accessories"]:
-        tex = os.path.join(avatar_dir, a["texture"]) if a["texture"] else None
-        mat = accessory_material("%s_acc_%s" % (name, a["id"]), tex, a["tint"])
+    for a in data.get("accessories", []):
+        tex = os.path.join(avatar_dir, a["texture"]) if a.get("texture") else None
+        mat = accessory_material("%s_acc_%s" % (name, a.get("id", a["name"])), tex,
+                                 a.get("tint", [1.0, 1.0, 1.0]), alpha=bool(a.get("alpha", False)))
         ob = make_mesh("%s_%s" % (name, a["name"]), a, mat, col)
-        ob.parent = parts[a["part"]]
+        ob.parent = parts.get(a.get("part"), root)
+        if a.get("offset"):
+            ob.location = conv(a["offset"])
 
+    root_part = data.get("root_part") or next(
+        (k for k, v in data["parts"].items() if v.get("parent") is None), "Torso"
+    )
     return dict(root=root, joints=joints, parts=parts, collection=col, height=data.get("height", 1.0),
-                type=data.get("rig", "R6"), root_part=data.get("root_part", "Torso"), data=data)
+                type=data.get("rig", "R6"), root_part=root_part, data=data)

@@ -1,4 +1,4 @@
-﻿"""SITTING, STANDING and IDLE/HOLDS (bounce style, see STYLE.md 2-3 and analysis/notes_sit.md).
+"""SITTING, STANDING and IDLE/HOLDS (bounce style, see STYLE.md 2-3 and analysis/notes_sit.md).
 
     sit(a, t, seat=None, scene=None, face=None)    collapse onto the floor, or onto a box seat (seat=dict(h=1.2))
     stand_up(a, t, kind="unroll"|"pop", face=None) grounded 5-fr unroll (default) or the comedy pop
@@ -110,11 +110,26 @@ def use_hip_pivot(a):
         a.ch["root.pivot"].key(0.0, 1.0, "linear")
 
 
-def _leg_bottoms(pose):
-    """Lowest z of the left and right leg (root space) for a partial pose dict (other channels 0)."""
+def _leg_bottoms(pose, rig="R6"):
+    """Lowest z of the left and right leg (relative to hip/torso_h=3) for a partial pose dict (other channels 0)."""
     p = {c: 0.0 for c in anim.ALL}
     p.update(pose)
-    eul = anim.joint_eulers(p)
+    eul = anim.joint_eulers(p, rig)
+    if rig == "R15":
+        fk = anim._r15_fk(eul)
+        out = []
+        for side in ("Left", "Right"):
+            low = 1e9
+            for part in (side + "UpperLeg", side + "LowerLeg", side + "Foot"):
+                c_pos, M, _ = fk[part]
+                half = anim.R15_MAP[part][3]
+                for sx in (-1, 1):
+                    for sy in (-1, 1):
+                        for sz in (-1, 1):
+                            z = c_pos[2] + anim._mv(M, (sx * half[0], sy * half[1], sz * half[2]))[2]
+                            low = min(low, z)
+            out.append(low - anim.TORSO_H)
+        return out
     T = anim._euler(eul["Torso"])
     out = []
     for name in ("Left Leg", "Right Leg"):
@@ -131,10 +146,9 @@ def _leg_bottoms(pose):
     return out
 
 
-def planted_legs(roll):
+def planted_legs(roll, rig="R6"):
     """Leg channels for a wide, flat-footed stance under a torso roll: both legs +-att_stance outward in the
-    world; the high-hip leg may go forward/out by up to att_relax_max deg to reach the floor. R6 legs are rigid
-    boxes, so for roll > ~5 deg the high foot floats a little (accepted, ~0.1 stud at 10 deg).
+    world; the high-hip leg may go forward/out by up to att_relax_max deg to reach the floor.
     Returns {channel: value}."""
     s = P["att_stance"]
     base = {"torso.roll": roll, "lleg.raise": s - roll, "rleg.raise": s + roll, "lleg.swing": 0.0,
@@ -152,7 +166,7 @@ def planted_legs(roll):
     best = (1e9, 0.0)
     k = 0.0
     while k <= P["att_relax_max"] + 1e-6:
-        bl, br = _leg_bottoms(pose(k))
+        bl, br = _leg_bottoms(pose(k), rig=rig)
         gap = (bl - br) if hi_leg == "lleg" else (br - bl)
         if gap <= 0.0:
             best = (0.0, k)
@@ -164,9 +178,22 @@ def planted_legs(roll):
     return {c: q[c] for c in ("lleg.raise", "rleg.raise", "lleg.swing", "rleg.swing")}
 
 
-def _lowest_body(p):
+def _lowest_body(p, rig="R6"):
     """Lowest z (root space) of the torso and legs only (arms may hang below a seat)."""
-    eul = anim.joint_eulers(p)
+    eul = anim.joint_eulers(p, rig)
+    if rig == "R15":
+        fk = anim._r15_fk(eul)
+        low = 1e9
+        for part in ("LowerTorso", "UpperTorso", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                     "RightUpperLeg", "RightLowerLeg", "RightFoot"):
+            c_pos, M, _ = fk[part]
+            half = anim.R15_MAP[part][3]
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    for sz in (-1, 1):
+                        z = c_pos[2] + anim._mv(M, (sx * half[0], sy * half[1], sz * half[2]))[2]
+                        low = min(low, z)
+        return low
     T = anim._euler(eul["Torso"])
     low = min(anim._mv(T, (sx, sy, sz))[2] for sx in (-1, 1) for sy in (-0.5, 0.5) for sz in (-1, 1))
     for name in ("Left Leg", "Right Leg"):
@@ -181,9 +208,11 @@ def _lowest_body(p):
     return low + anim.TORSO_H
 
 
-def _hip_z(p):
+def _hip_z(p, rig="R6"):
     """Height of the hip point (torso bottom centre) above the base, root space."""
-    T = anim._euler(anim.joint_eulers(p)["Torso"])
+    if rig == "R15":
+        return 2.0
+    T = anim._euler(anim.joint_eulers(p, rig)["Torso"])
     return anim._mv(T, (0, 0, -1))[2] + anim.TORSO_H
 
 
@@ -200,18 +229,18 @@ def _raw_pose(actor, t):
     return {c: actor._raw(c, t) for c in anim.ALL}
 
 
-def _base_of(p):
+def _base_of(p, rig="R6"):
     """Base height (feet origin) the bake gives for pose p in ground mode."""
     g = max(0.0, min(1.0, p["root.ground"]))
-    return p["root.z"] - g * anim.lowest_point(anim.joint_eulers(p))
+    return p["root.z"] - g * anim.lowest_point(anim.joint_eulers(p, rig), rig)
 
 
 def _base_raw(actor, t):
-    return _base_of(_raw_pose(actor, t))
+    return _base_of(_raw_pose(actor, t), actor.rig)
 
 
 def _lowest_raw(actor, t):
-    return anim.lowest_point(anim.joint_eulers(_raw_pose(actor, t)))
+    return anim.lowest_point(anim.joint_eulers(_raw_pose(actor, t), actor.rig), actor.rig)
 
 
 def pin_base(a, t0, t1, path):
@@ -252,7 +281,7 @@ def pin_sit(a, t0, t1, legs_world, base_path):
             p0, p1 = _raw_pose(actor, t0), _raw_pose(actor, t1)
             w0 = {g: p0[g + ".swing"] - p0["torso.pitch"] for g in ("lleg", "rleg")}
             w1 = {g: p1[g + ".swing"] - p1["torso.pitch"] for g in ("lleg", "rleg")}
-            cache[key] = (w0, w1, _base_of(p0), _base_of(p1))
+            cache[key] = (w0, w1, _base_of(p0, actor.rig), _base_of(p1, actor.rig))
         return cache[key]
 
     @a.layer
@@ -266,7 +295,7 @@ def pin_sit(a, t0, t1, legs_world, base_path):
             tot = legs_world(g, t, w0[g], w1[g]) + p["torso.pitch"]
             out[g + ".swing"] = tot - p[g + ".swing"]
             p[g + ".swing"] = tot
-        low = anim.lowest_point(anim.joint_eulers(p))
+        low = anim.lowest_point(anim.joint_eulers(p, actor.rig), actor.rig)
         floor = -low
         cur = p["root.z"] - low
         b = base_path(t, b0, b1, floor, p)
@@ -307,7 +336,7 @@ def turn(a, t, yaw):
     tp = P["turn_pitch"]
     a.move(t, dur, {"root.yaw": y0 + d}, ease="smooth")
     a.move(t, 2 * F, {"torso.roll": 0, "head.tilt": 0, "larm.raise": 0, "rarm.raise": 0,
-                      **planted_legs(0)}, ease="smooth")
+                      **planted_legs(0, rig=a.rig)}, ease="smooth")
     a.move(t, h, {"root.z": z0 - P["turn_dip_z"], "torso.pitch": tp, "legs.swing": tp,
                   "head.tilt": P["turn_head_tilt"] * (1 if d > 0 else -1)}, ease="out")
     a.move(t + h, h + F, {"root.z": z0, "torso.pitch": 0, "legs.swing": 0, "head.tilt": 0}, ease="smooth")
@@ -416,7 +445,7 @@ def sit(a, t, seat=None, scene=None, face=None):
                 wr = pose["rleg.swing"] - pose["torso.pitch"]
                 wv = 0.65 * max(wl, wr) + 0.35 * min(wl, wr)
                 q["lleg.swing"] = q["rleg.swing"] = wv + pose["torso.pitch"]
-                return -anim.lowest_point(anim.joint_eulers(q))
+                return -anim.lowest_point(anim.joint_eulers(q, a.rig), a.rig)
             u = (tt - ta) / (tl - ta)
             if not hopping:
                 return max(b0 + (b1 - b0) * u * u, floor)
@@ -431,7 +460,7 @@ def sit(a, t, seat=None, scene=None, face=None):
         off = bump * math.sin(math.pi * (v - 1.5) / 3.0) if 1.5 < v < 4.5 else 0.0
         if floor_sit:
             return floor + off
-        return max(h - _lowest_body(pose) + off, floor)   # seat contact (arms may hang past the seat)
+        return max(h - _lowest_body(pose, a.rig) + off, floor)   # seat contact (arms may hang past the seat)
 
     pin_sit(a, t, te, legs_world, base_path)
     return te
@@ -495,7 +524,7 @@ def stand_up(a, t, kind="unroll", forward=None, face=None):
         # floor: legs push the hips up from the floor; box: the seat holds the body until the feet take over
         if on_box and tt < tp + du:
             # the seat holds the hips (thighs 0.5 thick under them) until the feet take over
-            return max(floor, h + 0.5 - _hip_z(pose))
+            return max(floor, h + 0.5 - _hip_z(pose, a.rig))
         return floor
 
     pin_sit(a, t, te, legs_world, base_path)
@@ -619,12 +648,12 @@ def attitude(a, t, roll=10.0, face=None):
     use_hip_pivot(a)
     if face:
         a.face(t - F, face)
-    legs = planted_legs(roll)
+    legs = planted_legs(roll, rig=a.rig)
     o = P["att_arms_out"]
     d = P["att_fr"] * F
-    # rigid R6 legs cannot both touch under a hip tilt: split the gap, the high foot floats half of it and the
+    # rigid legs cannot both touch under a hip tilt: split the gap, the high foot floats half of it and the
     # low foot sinks half of it into the floor (invisible from chest height)
-    bl, br = _leg_bottoms(dict(legs, **{"torso.roll": roll}))
+    bl, br = _leg_bottoms(dict(legs, **{"torso.roll": roll}), rig=a.rig)
     sink = 0.5 * abs(bl - br)
     a.move(t, d, {"root.z": -sink, "torso.roll": roll, "head.tilt": roll * P["att_head"], **legs,
                   "larm.raise": o - roll, "rarm.raise": o + roll}, ease="smooth")

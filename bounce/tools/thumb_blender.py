@@ -1,4 +1,4 @@
-﻿"""Blender side of bounce/tools/thumb.py: posed characters -> transparent high-res PNGs (or a lineup sheet).
+"""Blender side of bounce/tools/thumb.py: posed characters -> transparent high-res PNGs (or a lineup sheet).
 
     blender -b --python bounce/tools/thumb_blender.py -- <job.json>
 """
@@ -47,7 +47,8 @@ if job["engine"] == "cycles":
     except Exception as e:
         print("cpu render", e)
 else:
-    R.engine = "BLENDER_EEVEE"
+    _engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+    R.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in _engines else "BLENDER_EEVEE"
     scene.eevee.taa_render_samples = job["samples"]
     for attr, val in (("use_raytracing", True), ("use_shadows", True), ("shadow_ray_count", 3),
                       ("shadow_step_count", 12), ("use_fast_gi", True)):
@@ -127,15 +128,25 @@ def set_face(rig, fname):
     if not os.path.exists(p):
         print("no face", p)
         return
+    head = rig["parts"].get("Head")
+    if head is None:
+        return
     img = face_imgs.setdefault(fname, bpy.data.images.load(p, check_existing=True))
-    for slot in rig["parts"]["Head"].material_slots:
-        for n in slot.material.node_tree.nodes:
-            if n.type == "TEX_IMAGE":
-                n.image = img
+    for slot in head.material_slots:
+        if slot.material and slot.material.node_tree:
+            for n in slot.material.node_tree.nodes:
+                if n.type == "TEX_IMAGE":
+                    n.image = img
 
 
 def build(name, st, loc=(0, 0)):
-    adir = os.path.join(ROOT, "assets", "avatars_classic", st["avatar"])
+    av = st["avatar"]
+    adir = os.path.join(ROOT, "assets", "avatars_classic", av)
+    if not os.path.isfile(os.path.join(adir, "avatar.json")):
+        for cand in (os.path.join(ROOT, "assets", "avatars", av), os.path.join(ROOT, av), av):
+            if os.path.isfile(os.path.join(cand, "avatar.json")):
+                adir = cand
+                break
     rig = rbx_import.import_avatar(adir, name)
     r = rig["root"]
     r.rotation_mode = "XYZ"
@@ -240,7 +251,12 @@ else:
         render(os.path.join(job["out"], n + "_full.png"))
         # close: waist up, square, for the thumbnail crop
         R.resolution_x = R.resolution_y = res
-        hip = rig["joints"]["Torso"].matrix_world.translation.z - 1.0
+        if "Torso" in rig["joints"]:
+            hip = rig["joints"]["Torso"].matrix_world.translation.z - 1.0
+        elif "LowerTorso" in rig["joints"]:
+            hip = rig["joints"]["LowerTorso"].matrix_world.translation.z
+        else:
+            hip = rig["root"].matrix_world.translation.z + 2.0
         frame(mesh_points(rig, zmin=hip - 0.3), dir_from(fwd, 0, 2), 85, 0.06)
         render(os.path.join(job["out"], n + "_close.png"))
 print("THUMBS DONE")

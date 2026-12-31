@@ -1,4 +1,4 @@
-﻿"""WALKING move family: walk / turn / stop / face / release.
+"""WALKING move family: walk / turn / stop / face / release.
 
     walk(a, t, x, y, scene=None, gait="walk")  turn into the heading, step cycle to (x, y), stop with the weight
                                                carrying forward and springing back. Returns the time the stop
@@ -123,7 +123,7 @@ def _leg_comp(pitch, roll, hip_back=None):
     if hip_back is None:
         hip_back = math.sin(math.radians(pitch))
     sw = _asind(hip_back / LEG) + pitch
-    ex = _asind(math.sin(math.radians(roll)) * 0.5)
+    ex = 0.0 if hip_back == 0.0 else _asind(math.sin(math.radians(roll)) * 0.5)
     return sw, roll + ex
 
 
@@ -151,7 +151,8 @@ def _plant(a, t):
             else:
                 pitch = actor._raw("torso.pitch", tt)
                 roll = actor._raw("torso.roll", tt)
-                sw, rc = _leg_comp(pitch, roll)
+                is_r15 = getattr(actor, "rig", "R6") == "R15"
+                sw, rc = _leg_comp(pitch, roll, hip_back=0.0 if is_r15 else None)
                 out = {"legs.swing": sw, "lleg.raise": -rc, "rleg.raise": rc}
             if w < 1:
                 out = {k: v * w for k, v in out.items()}
@@ -426,8 +427,9 @@ def walk(a, t, x, y, scene=None, gait="walk", stop_at_end=True):
             a.move(tk, 1.5 * F, {"arms.swing": G["carry_swing"] - G["load_bob"]}, ease="out")
             a.move(tk + 1.5 * F, 2 * F, {"arms.swing": G["carry_swing"]}, ease="smooth")
 
+    is_r15 = getattr(a, "rig", "R6") == "R15"
     bob, bdel = G["bob"], G["bob_delay"]
-    sh = math.sin(math.radians(G["lean"]))
+    sh = 0.0 if is_r15 else math.sin(math.radians(G["lean"]))
     limp = G.get("limp", 0.0)
 
     def phi_at(tt):
@@ -446,21 +448,24 @@ def walk(a, t, x, y, scene=None, gait="walk", stop_at_end=True):
         lo, ro, u = _feet(ph, n, d, sh)
         pb = G["pitch_bob"] * w * math.cos(2 * math.pi * phi_at(tt - bdel))   # most forward at contact
         pitch = actor._raw("torso.pitch", tt) + pb
-        hb = math.sin(math.radians(pitch))     # hips sit this far behind the torso centre
+        hb = 0.0 if is_r15 else math.sin(math.radians(pitch))     # hips sit this far behind the torso centre
         lt = _asind((lo + hb) / LEG) + pitch
         rt = _asind((ro + hb) / LEG) + pitch
         lf = 1 + limp * (1 if j % 2 else -1)
         roll_l = G["roll"] * w * lf * math.sin(math.pi * ph)   # j even: left stance -> lean left (negative)
         rl = roll_l + actor._raw("torso.roll", tt)
-        _, rc = _leg_comp(0.0, rl)
+        _, rc = _leg_comp(0.0, rl, hip_back=0.0 if is_r15 else None)
         out = {"lleg.swing": lt, "rleg.swing": rt, "root.z": bob * w * bobn(tt), "torso.pitch": pb,
                "torso.roll": roll_l, "lleg.raise": -rc, "rleg.raise": rc}
-        if G.get("swing_raise"):
+        if G.get("swing_raise") or is_r15:
             ue = 0.4 if ph >= n else 1.0          # the final half step lands at u = 0.4
             q = max(0.0, min(1.0, (ph - j - P["toe_off"]) / (ue - P["toe_off"])))
             kk = math.sin(math.pi * q) * (1.0 if j > 0 else 0.0)
-            sl = "rleg.raise" if j % 2 == 0 else "lleg.raise"
-            out[sl] += G["swing_raise"] * kk
+            if G.get("swing_raise"):
+                sl = "rleg.raise" if j % 2 == 0 else "lleg.raise"
+                out[sl] += G["swing_raise"] * kk
+            if is_r15:
+                out["rknee.bend" if j % 2 == 0 else "lknee.bend"] = 22.0 * w * kk
         out["head.nod"] = -0.6 * G["pitch_bob"] * w * math.cos(2 * math.pi * phi_at(tt - F)) \
             + G["head_bob"] * w * (0.5 - bobn(tt - 1.25 * F)) * 2
         return out

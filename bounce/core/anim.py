@@ -1,5 +1,5 @@
-﻿"""Keyframe timeline for R6 actors and the camera. Pure Python (runs outside Blender); `Scene.bake()` writes the
-per-frame data the Blender renderer reads.
+"""Keyframe timeline for R6 and R15 actors and the camera. Pure Python (runs outside Blender); `Scene.bake()`
+writes the per-frame data the Blender renderer reads.
 
 Units: time in SECONDS (render fps is chosen at bake time), distances in studs, angles in degrees.
 World: Blender axes. x right, y forward (away from the default camera), z up. Yaw 0 = facing +y... the default
@@ -12,8 +12,11 @@ Channels (all default 0):
     root.ground                        1 = keep the lowest point of the body at root.z (feet on the floor,
                                         a lying body on the floor); 0 = raw (root.z is the feet base)
     torso.pitch torso.roll torso.twist lean forward +, lean to own right +, turn left +
+    waist.pitch waist.roll waist.twist R15 UpperTorso bend/turn relative to LowerTorso (optional)
     head.nod head.turn head.tilt       look down +, look left +, tilt to own right +
     larm.* rarm.* lleg.* rleg.*        swing (forward +), raise (sideways outward +), twist
+    lelbow.* relbow.* lknee.* rknee.*  R15 elbow/knee bend (+ = anatomical flex) & twist
+    lwrist.* rwrist.* lankle.* rankle.* R15 hand/foot articulation
 Keys are per channel. A key's ease shapes the transition that ARRIVES at it. Each limb group can lag behind
 the body (overlapping action): `Actor.lag = {"head": 0.06, ...}` shifts sampling of that group's keys.
 """
@@ -25,15 +28,30 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ease as E  # noqa: E402
 
-GROUPS = ("root", "torso", "head", "larm", "rarm", "lleg", "rleg")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+GROUPS = (
+    "root", "torso", "waist", "head",
+    "larm", "rarm", "lelbow", "relbow", "lwrist", "rwrist",
+    "lleg", "rleg", "lknee", "rknee", "lankle", "rankle",
+)
 CHANNELS = {
     "root": ("x", "y", "z", "yaw", "ground", "pivot"),
     "torso": ("pitch", "roll", "twist"),
+    "waist": ("pitch", "roll", "twist"),
     "head": ("nod", "turn", "tilt"),
     "larm": ("swing", "raise", "twist"),
     "rarm": ("swing", "raise", "twist"),
+    "lelbow": ("bend", "twist"),
+    "relbow": ("bend", "twist"),
+    "lwrist": ("bend", "tilt", "twist"),
+    "rwrist": ("bend", "tilt", "twist"),
     "lleg": ("swing", "raise", "twist"),
     "rleg": ("swing", "raise", "twist"),
+    "lknee": ("bend", "twist"),
+    "rknee": ("bend", "twist"),
+    "lankle": ("pitch", "roll", "twist"),
+    "rankle": ("pitch", "roll", "twist"),
 }
 DEFAULT = {"root.ground": 1.0}
 F30 = 1 / 30.0
@@ -51,11 +69,44 @@ SPRING_CLASS = {
 }
 SPRING_DEFAULT = {
     "root": None, "root.z": (5 * F30, 0.5), "root.yaw": (5 * F30, 0.55),
-    "torso": (5 * F30, 0.5), "head": (5 * F30, 0.4),
+    "torso": (5 * F30, 0.5), "waist": (5 * F30, 0.5), "head": (5 * F30, 0.4),
     "larm": (5 * F30, 0.45), "rarm": (5 * F30, 0.45),
+    "lelbow": (5 * F30, 0.45), "relbow": (5 * F30, 0.45),
+    "lwrist": (5 * F30, 0.45), "rwrist": (5 * F30, 0.45),
     "lleg": (5 * F30, 0.55), "rleg": (5 * F30, 0.55),
+    "lknee": (5 * F30, 0.55), "rknee": (5 * F30, 0.55),
+    "lankle": (5 * F30, 0.55), "rankle": (5 * F30, 0.55),
 }
 ALL = ["%s.%s" % (g, c) for g in GROUPS for c in CHANNELS[g]]
+
+_RIG_CACHE = {}
+
+
+def detect_rig(avatar):
+    """Return 'R15' or 'R6' by inspecting avatar.json or avatars_classic/<avatar>.json (cached)."""
+    if not avatar:
+        return "R6"
+    if avatar in _RIG_CACHE:
+        return _RIG_CACHE[avatar]
+    cands = [
+        os.path.join(ROOT, "assets", "avatars_classic", avatar, "avatar.json"),
+        os.path.join(ROOT, "assets", "avatars", avatar, "avatar.json"),
+        os.path.join(ROOT, avatar, "avatar.json"),
+        os.path.join(ROOT, "avatars_classic", avatar + ".json"),
+        os.path.join(ROOT, "avatars", avatar + ".json"),
+    ]
+    rig = "R6"
+    for p in cands:
+        if os.path.isfile(p):
+            try:
+                data = json.load(open(p, encoding="utf-8-sig"))
+                if data.get("rig") == "R15" or "LowerTorso" in (data.get("parts") or {}):
+                    rig = "R15"
+            except Exception:
+                pass
+            break
+    _RIG_CACHE[avatar] = rig
+    return rig
 
 
 class Channel:
@@ -93,11 +144,19 @@ class Channel:
 
 def _expand(pose):
     """Pose shorthand: {"arms.swing": 30} -> both arms; {"legs.raise": 5}; mirrored {"arms.raise": (10, -5)}
-    gives (left, right)."""
+    gives (left, right). Also supports elbows, wrists, knees, ankles."""
     out = {}
+    pairs = {
+        "arms": ("larm", "rarm"),
+        "elbows": ("lelbow", "relbow"),
+        "wrists": ("lwrist", "rwrist"),
+        "legs": ("lleg", "rleg"),
+        "knees": ("lknee", "rknee"),
+        "ankles": ("lankle", "rankle"),
+    }
     for k, v in pose.items():
         g, c = k.split(".")
-        pair = {"arms": ("larm", "rarm"), "legs": ("lleg", "rleg")}.get(g)
+        pair = pairs.get(g)
         if pair:
             lv, rv = (v if isinstance(v, (tuple, list)) else (v, v))
             out["%s.%s" % (pair[0], c)] = lv
@@ -108,15 +167,20 @@ def _expand(pose):
 
 
 class Actor:
-    def __init__(self, name, avatar=None, x=0.0, y=0.0, yaw=0.0, lag=None):
+    def __init__(self, name, avatar=None, x=0.0, y=0.0, yaw=0.0, lag=None, rig=None):
         self.name = name
         self.avatar = avatar or name
+        self.rig = rig or detect_rig(self.avatar)
         self.ch = {c: Channel(DEFAULT.get(c, 0.0)) for c in ALL}
         self.ch["root.x"].default = x
         self.ch["root.y"].default = y
         self.ch["root.yaw"].default = yaw
         # overlapping action defaults (seconds): measured lags go in here (see analysis/STYLE.md)
-        self.lag = dict(root=0.0, torso=0.0, head=F30, larm=F30, rarm=F30, lleg=0.0, rleg=0.0)
+        self.lag = dict(
+            root=0.0, torso=0.0, waist=0.0, head=F30,
+            larm=F30, rarm=F30, lelbow=F30, relbow=F30, lwrist=F30, rwrist=F30,
+            lleg=0.0, rleg=0.0, lknee=0.0, rknee=0.0, lankle=0.0, rankle=0.0,
+        )
         if lag:
             self.lag.update(lag)
         # SPRING FOLLOW (the core of the style, see analysis/STYLE.md): each channel's keyed target is chased by a
@@ -130,9 +194,24 @@ class Actor:
         self.pivot_z = -1.0      # root.pivot point below the torso centre: -1 = hips, -3 = feet
         self._nospring = {}     # channel -> [(t0, t1)]: spring off (follows keys exactly) inside the window
         self.layers = []        # callables (actor, t) -> {channel: additive offset}
+        self.r15_clips = []     # (t0, t1, clip_name, speed, fade, loop, weight) from assets/anims/r15.json
         self.face_keys = []     # (t, face name) for expression swaps
         self.events = []        # recorded key moments (see event())
         self.visible = [(0.0, True)]
+
+    def play_r15(self, clip_name, t0=0.0, t1=None, speed=1.0, fade=0.12, loop=None, weight=1.0):
+        """Layer a Roblox R15 animation from assets/anims/r15.json onto this actor over [t0, t1]."""
+        anims = load_r15_anims()
+        if clip_name not in anims:
+            raise ValueError("unknown R15 animation %r (available: %s)" % (clip_name, ", ".join(sorted(anims))))
+        clip = anims[clip_name]
+        if t1 is None:
+            t1 = t0 + max(0.05, clip["length"] / max(1e-4, speed))
+        self.r15_clips.append(dict(
+            name=clip_name, t0=float(t0), t1=float(t1), speed=float(speed),
+            fade=float(fade), loop=bool(clip["loop"] if loop is None else loop), weight=float(weight),
+        ))
+        return t1
 
     # -------------------------------------------------- authoring
     def value(self, c, t):
@@ -161,9 +240,17 @@ class Actor:
 
     def _pivot_offset(self, t, pv):
         p = {c: self.ch[c].sample(t) for c in ALL}
-        T = _euler(joint_eulers(p)["Torso"])
-        hx, hy, _ = _mv(T, (0, 0, self.pivot_z))
-        dx, dy = -hx * pv, -hy * pv
+        eul = joint_eulers(p, self.rig)
+        rp = root_part(self.rig)
+        T = _euler(eul[rp])
+        # R6 Torso rotates at z=3 (pivot_z=-1 gives hip); R15 LowerTorso already rotates at hip z=2
+        pz = self.pivot_z if self.rig == "R6" else 0.0
+        if self.rig == "R15" and pv > 1.0:
+            # Interpolate between hip (pv<=1 -> 0) and feet (pv=3 -> -2.0)
+            hx, hy, _ = _mv(T, (0, 0, -(pv - 1.0)))
+        else:
+            hx, hy, _ = _mv(T, (0, 0, pz * pv))
+        dx, dy = -hx, -hy
         yw = math.radians(p["root.yaw"])
         return dx * math.cos(yw) - dy * math.sin(yw), dx * math.sin(yw) + dy * math.cos(yw)
 
@@ -213,7 +300,14 @@ class Actor:
         its keys exactly there (hard stops, hand-built paths) and the spring resumes from that state after."""
         if isinstance(channels, str):
             channels = [channels]
-        pairs = {"arms": ("larm", "rarm"), "legs": ("lleg", "rleg")}
+        pairs = {
+            "arms": ("larm", "rarm"),
+            "elbows": ("lelbow", "relbow"),
+            "wrists": ("lwrist", "rwrist"),
+            "legs": ("lleg", "rleg"),
+            "knees": ("lknee", "rknee"),
+            "ankles": ("lankle", "rankle"),
+        }
         flat = []
         for c in channels:
             g, _, n = c.partition(".")
@@ -325,32 +419,58 @@ class Actor:
                     out[cc] = out.get(cc, 0.0) + vv
         return out
 
+    def _apply_r15_clips(self, eul, t):
+        if not self.r15_clips or self.rig != "R15":
+            return eul
+        anims = load_r15_anims()
+        out = dict(eul)
+        for cl in self.r15_clips:
+            t0, t1 = cl["t0"], cl["t1"]
+            if t < t0 or t > t1:
+                continue
+            fade = max(1e-4, cl["fade"])
+            w = cl["weight"] * min(1.0, (t - t0) / fade, (t1 - t) / fade)
+            if w <= 1e-4:
+                continue
+            mats = _sample_r15_clip(anims[cl["name"]], (t - t0) * cl["speed"], cl["loop"], w)
+            for jname, Mc in mats.items():
+                if jname in out:
+                    order = JOINT_ORDER.get(jname, "XYZ")
+                    M = _mm(joint_matrix(jname, out[jname]), Mc)
+                    out[jname] = _mat_to_euler(M, order)
+        return out
+
     def world(self, t):
-        """Final posed state at t (springs + layers + pivot + ground contact): loc, yaw (rad), joint eulers."""
+        """Final posed state at t (springs + layers + r15 clips + pivot + ground contact): loc, yaw (rad), joint eulers."""
         p = self.sample(t)
-        eul = joint_eulers(p)
+        eul = joint_eulers(p, self.rig)
+        eul = self._apply_r15_clips(eul, t)
         x, y = p["root.x"], p["root.y"]
         pv = p.get("root.pivot", 0.0)
         if pv:
             # rotate the torso about a point below its centre (hips/feet) instead of its centre: shift the root
             # so that point stays where it was (horizontal only; height is handled by ground contact)
-            T = _euler(eul["Torso"])
-            hx, hy, _ = _mv(T, (0, 0, self.pivot_z))
-            dx, dy = -hx * pv, -hy * pv
+            T = _euler(eul[root_part(self.rig)])
+            if self.rig == "R15" and pv > 1.0:
+                hx, hy, _ = _mv(T, (0, 0, -(pv - 1.0)))
+            else:
+                pz = self.pivot_z if self.rig == "R6" else 0.0
+                hx, hy, _ = _mv(T, (0, 0, pz * pv))
+            dx, dy = -hx, -hy
             yw = math.radians(p["root.yaw"])
             x += dx * math.cos(yw) - dy * math.sin(yw)
             y += dx * math.sin(yw) + dy * math.cos(yw)
         z = p["root.z"]
         g = max(0.0, min(1.0, p["root.ground"]))
         if g > 0:
-            z = z - g * lowest_point(eul)
+            z = z - g * lowest_point(eul, self.rig)
         return dict(loc=(x, y, z), yaw=math.radians(p["root.yaw"]), eul=eul, pose=p)
 
     def bounds(self, t, hair=0.6):
         """World-space box of the posed body at t: dict(min=(x,y,z), max=(x,y,z), head=(x,y,z) head centre,
         top=z of the head top incl. a hair/hat allowance). For camera framing of sitting/lying/jumping bodies."""
         w = self.world(t)
-        pts, head = body_points(w["eul"])
+        pts, head = body_points(w["eul"], self.rig)
         yw = w["yaw"]
         c, s_ = math.cos(yw), math.sin(yw)
         lx, ly, lz = w["loc"]
@@ -427,12 +547,23 @@ def _euler(e, order="XYZ"):
 # hanging or raised limb turns it about its own long axis instead of sweeping it around the torso's vertical.
 # With raise = 0 or twist = 0 this is identical to the old XYZ order (Rz*Ry*Rx), so poses keyed with only
 # swing+raise or only swing+twist (twist = azimuth of a forward arm) are unchanged.
-JOINT_ORDER = {"Torso": "XYZ", "Head": "XYZ", "Left Arm": "XZY", "Right Arm": "XZY",
-               "Left Leg": "XZY", "Right Leg": "XZY"}
+JOINT_ORDER = {
+    "Torso": "XYZ", "Head": "XYZ", "Left Arm": "XZY", "Right Arm": "XZY",
+    "Left Leg": "XZY", "Right Leg": "XZY",
+    "LowerTorso": "XYZ", "UpperTorso": "XYZ",
+    "LeftUpperArm": "XZY", "LeftLowerArm": "XYZ", "LeftHand": "XYZ",
+    "RightUpperArm": "XZY", "RightLowerArm": "XYZ", "RightHand": "XYZ",
+    "LeftUpperLeg": "XZY", "LeftLowerLeg": "XYZ", "LeftFoot": "XYZ",
+    "RightUpperLeg": "XZY", "RightLowerLeg": "XYZ", "RightFoot": "XYZ",
+}
+
+
+def root_part(rig="R6"):
+    return "LowerTorso" if rig == "R15" else "Torso"
 
 
 def joint_matrix(name, e):
-    """Rotation matrix of joint `name` (in its parent = torso frame) from its joint_eulers() triple."""
+    """Rotation matrix of joint `name` (in its parent frame) from its joint_eulers() triple."""
     return _euler(e, JOINT_ORDER.get(name, "XYZ"))
 
 
@@ -440,10 +571,149 @@ def joint_matrix(name, e):
 euler_matrix, mat_mul, mat_vec = None, None, None
 
 
-def joint_eulers(p):
-    """Semantic channels -> Blender joint eulers (radians; components x = swing, y = raise, z = twist for limbs)
-    for the importer's joint empties. Rotation order per part: JOINT_ORDER (use joint_matrix(name, e))."""
+def _mat_to_euler(M, order="XYZ"):
+    """Convert 3x3 rotation matrix M to Blender Euler angles (radians) in `order` ('XYZ' or 'XZY')."""
+    if order == "XZY":
+        sc = max(-1.0, min(1.0, M[1][0]))
+        if abs(sc) < 0.99999:
+            c = math.asin(sc)
+            a = math.atan2(-M[1][2], M[1][1])
+            b = math.atan2(-M[2][0], M[0][0])
+        else:
+            c = math.copysign(math.pi / 2, sc)
+            a = math.atan2(M[2][1], M[2][2])
+            b = 0.0
+        return (a, b, c)
+    sb = max(-1.0, min(1.0, -M[2][0]))
+    if abs(sb) < 0.99999:
+        b = math.asin(sb)
+        a = math.atan2(M[2][1], M[2][2])
+        c = math.atan2(M[1][0], M[0][0])
+    else:
+        b = math.copysign(math.pi / 2, sb)
+        a = math.atan2(-M[1][2], M[1][1])
+        c = 0.0
+    return (a, b, c)
+
+
+def _mat_to_quat(M):
+    tr = M[0][0] + M[1][1] + M[2][2]
+    if tr > 0:
+        s = 2.0 * math.sqrt(tr + 1.0)
+        return (0.25 * s, (M[2][1] - M[1][2]) / s, (M[0][2] - M[2][0]) / s, (M[1][0] - M[0][1]) / s)
+    if M[0][0] > M[1][1] and M[0][0] > M[2][2]:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + M[0][0] - M[1][1] - M[2][2]))
+        return ((M[2][1] - M[1][2]) / s, 0.25 * s, (M[0][1] + M[1][0]) / s, (M[0][2] + M[2][0]) / s)
+    if M[1][1] > M[2][2]:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + M[1][1] - M[0][0] - M[2][2]))
+        return ((M[0][2] - M[2][0]) / s, (M[0][1] + M[1][0]) / s, 0.25 * s, (M[1][2] + M[2][1]) / s)
+    s = 2.0 * math.sqrt(max(1e-12, 1.0 + M[2][2] - M[0][0] - M[1][1]))
+    return ((M[1][0] - M[0][1]) / s, (M[0][2] + M[2][0]) / s, (M[1][2] + M[2][1]) / s, 0.25 * s)
+
+
+def _quat_to_mat(q):
+    w, x, y, z = q
+    return (
+        (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+
+
+def _quat_slerp(q0, q1, u):
+    dot = sum(a * b for a, b in zip(q0, q1))
+    if dot < 0.0:
+        q1 = tuple(-b for b in q1)
+        dot = -dot
+    if dot > 0.9995:
+        res = tuple(a + u * (b - a) for a, b in zip(q0, q1))
+        n = math.sqrt(sum(v * v for v in res)) or 1.0
+        return tuple(v / n for v in res)
+    th0 = math.acos(max(-1.0, min(1.0, dot)))
+    th = th0 * u
+    s0 = math.cos(th) - dot * math.sin(th) / math.sin(th0)
+    s1 = math.sin(th) / math.sin(th0)
+    return tuple(s0 * a + s1 * b for a, b in zip(q0, q1))
+
+
+_R15_ANIMS = None
+
+
+def load_r15_anims():
+    """Load and cache assets/anims/r15.json."""
+    global _R15_ANIMS
+    if _R15_ANIMS is None:
+        p = os.path.join(ROOT, "assets", "anims", "r15.json")
+        _R15_ANIMS = json.load(open(p, encoding="utf-8-sig")) if os.path.isfile(p) else {}
+    return _R15_ANIMS
+
+
+def _rbx_to_bl_rot(tr):
+    """Convert Roblox CFrame rotation [px,py,pz, r00..r22] to Blender joint matrix (x, -z, y)."""
+    r = tr[3:]
+    return (
+        (r[0], -r[2], r[1]),
+        (-r[6], r[8], -r[7]),
+        (r[3], -r[5], r[4]),
+    )
+
+
+def _sample_r15_clip(clip, t_local, loop=True, weight=1.0):
+    times = clip["times"]
+    if not times:
+        return {}
+    length = clip.get("length", times[-1]) or 0.0
+    if length > 1e-6:
+        tt = (t_local % length) if loop else max(0.0, min(length, t_local))
+    else:
+        tt = 0.0
+    if tt <= times[0]:
+        i0 = i1 = 0
+        u = 0.0
+    elif tt >= times[-1]:
+        i0 = i1 = len(times) - 1
+        u = 0.0
+    else:
+        lo, hi = 0, len(times) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if times[mid] <= tt:
+                lo = mid
+            else:
+                hi = mid
+        i0, i1 = lo, hi
+        u = (tt - times[i0]) / max(1e-6, times[i1] - times[i0])
+    out = {}
+    for pname, tr in clip["tracks"].items():
+        q0 = _mat_to_quat(_rbx_to_bl_rot(tr[i0]))
+        q = q0 if i0 == i1 else _quat_slerp(q0, _mat_to_quat(_rbx_to_bl_rot(tr[i1])), u)
+        if weight < 0.9999:
+            q = _quat_slerp((1.0, 0.0, 0.0, 0.0), q, weight)
+        out[pname] = _quat_to_mat(q)
+    return out
+
+
+def joint_eulers(p, rig="R6"):
+    """Semantic channels -> Blender joint eulers (radians) for the importer's joint empties."""
     r = math.radians
+    if rig == "R15":
+        return {
+            "LowerTorso": (r(-p["torso.pitch"]), r(p["torso.roll"]), r(p["torso.twist"])),
+            "UpperTorso": (r(-p["waist.pitch"]), r(p["waist.roll"]), r(p["waist.twist"])),
+            "Head": (r(-p["head.nod"]), r(p["head.tilt"]), r(p["head.turn"])),
+            "LeftUpperArm": (r(p["larm.swing"]), r(p["larm.raise"]), r(-p["larm.twist"])),
+            "LeftLowerArm": (r(p["lelbow.bend"]), 0.0, r(-p["lelbow.twist"])),
+            "LeftHand": (r(p["lwrist.bend"]), r(p["lwrist.tilt"]), r(-p["lwrist.twist"])),
+            "RightUpperArm": (r(p["rarm.swing"]), r(-p["rarm.raise"]), r(p["rarm.twist"])),
+            "RightLowerArm": (r(p["relbow.bend"]), 0.0, r(p["relbow.twist"])),
+            "RightHand": (r(p["rwrist.bend"]), r(-p["rwrist.tilt"]), r(p["rwrist.twist"])),
+            "LeftUpperLeg": (r(p["lleg.swing"]), r(p["lleg.raise"]), r(-p["lleg.twist"])),
+            "LeftLowerLeg": (r(-p["lknee.bend"]), 0.0, r(-p["lknee.twist"])),
+            "LeftFoot": (r(-p["lankle.pitch"]), r(p["lankle.roll"]), r(-p["lankle.twist"])),
+            "RightUpperLeg": (r(p["rleg.swing"]), r(-p["rleg.raise"]), r(p["rleg.twist"])),
+            "RightLowerLeg": (r(-p["rknee.bend"]), 0.0, r(p["rknee.twist"])),
+            "RightFoot": (r(-p["rankle.pitch"]), r(-p["rankle.roll"]), r(p["rankle.twist"])),
+        }
     return {
         "Torso": (r(-p["torso.pitch"]), r(p["torso.roll"]), r(p["torso.twist"])),
         "Head": (r(-p["head.nod"]), r(p["head.tilt"]), r(p["head.turn"])),
@@ -463,12 +733,64 @@ PARTS = {
     "Right Leg": ((0.5, 0, -1.0), (0.5, 0.5, 1.0), (0, 0, -1.0)),
 }
 TORSO_H = 3.0  # torso centre above the feet
+
+# R15 rig hierarchy (parent-first order) in Blender space relative to R6 torso center (soles at z = -3.0)
+R15_PARTS = [
+    ("LowerTorso",    None,            (0.0, 0.0, -1.000),  (0.9955, 0.502,  0.2005), (0.0, 0.0, -0.800)),
+    ("UpperTorso",    "LowerTorso",    (0.0, 0.0, -0.600),  (0.9715, 0.502,  0.8490), (0.0, 0.0,  0.200)),
+    ("Head",          "UpperTorso",    (0.0, 0.0,  1.049),  (0.5795, 0.5805, 0.5910), (0.0, 0.0,  1.586)),
+    ("LeftUpperArm",  "UpperTorso",    (-1.0, 0.0, 0.790),  (0.5005, 0.501,  0.6210), (-1.5, 0.0, 0.369)),
+    ("LeftLowerArm",  "LeftUpperArm",  (-1.5, 0.0, 0.014),  (0.5005, 0.501,  0.5590), (-1.5, 0.0,-0.224)),
+    ("LeftHand",      "LeftLowerArm",  (-1.5, 0.0,-0.756),  (0.4920, 0.514,  0.1580), (-1.5, 0.0,-0.850)),
+    ("RightUpperArm", "UpperTorso",    (1.0, 0.0,  0.790),  (0.5005, 0.501,  0.6210), (1.5, 0.0,  0.369)),
+    ("RightLowerArm", "RightUpperArm", (1.5, 0.0,  0.014),  (0.5005, 0.501,  0.5590), (1.5, 0.0, -0.224)),
+    ("RightHand",     "RightLowerArm", (1.5, 0.0, -0.756),  (0.4920, 0.514,  0.1580), (1.5, 0.0, -0.850)),
+    ("LeftUpperLeg",  "LowerTorso",    (-0.5, 0.0,-1.000),  (0.4965, 0.4865, 0.6815), (-0.5, 0.0,-1.421)),
+    ("LeftLowerLeg",  "LeftUpperLeg",  (-0.5, 0.0,-1.870),  (0.4965, 0.4865, 0.6505), (-0.5, 0.0,-2.201)),
+    ("LeftFoot",      "LeftLowerLeg",  (-0.5, 0.0,-2.797),  (0.5045, 0.5005, 0.1560), (-0.5, 0.0,-2.850)),
+    ("RightUpperLeg", "LowerTorso",    (0.5, 0.0, -1.000),  (0.4965, 0.4865, 0.6815), (0.5, 0.0, -1.421)),
+    ("RightLowerLeg", "RightUpperLeg", (0.5, 0.0, -1.870),  (0.4965, 0.4865, 0.6505), (0.5, 0.0, -2.201)),
+    ("RightFoot",     "RightLowerLeg", (0.5, 0.0, -2.797),  (0.5045, 0.5005, 0.1560), (0.5, 0.0, -2.850)),
+]
+R15_MAP = {row[0]: row for row in R15_PARTS}
 euler_matrix, mat_mul, mat_vec = _euler, _mm, _mv
 
 
-def body_points(eul):
-    """Corner points of every posed part in root space (root at the feet, torso centre at z=3), and the head
-    centre. Used by bounds() for framing."""
+def _r15_fk(eul):
+    """Forward kinematics for all 15 R15 parts in root space (soles at z = 0)."""
+    frames = {}
+    for name, par, piv, _half, cen in R15_PARTS:
+        R_loc = joint_matrix(name, eul.get(name, (0.0, 0.0, 0.0)))
+        if par is None:
+            j_pos = (piv[0], piv[1], piv[2] + TORSO_H)
+            M = R_loc
+        else:
+            c_par, M_par, cen_par = frames[par]
+            rel_piv = (piv[0] - cen_par[0], piv[1] - cen_par[1], piv[2] - cen_par[2])
+            dp = _mv(M_par, rel_piv)
+            j_pos = (c_par[0] + dp[0], c_par[1] + dp[1], c_par[2] + dp[2])
+            M = _mm(M_par, R_loc)
+        rel_cen = (cen[0] - piv[0], cen[1] - piv[1], cen[2] - piv[2])
+        dc = _mv(M, rel_cen)
+        c_pos = (j_pos[0] + dc[0], j_pos[1] + dc[1], j_pos[2] + dc[2])
+        frames[name] = (c_pos, M, cen)
+    return frames
+
+
+def body_points(eul, rig="R6"):
+    """Corner points of every posed part in root space (root at the feet), and the head centre."""
+    if rig == "R15" or "LowerTorso" in eul:
+        fk = _r15_fk(eul)
+        pts = []
+        for name, _par, _piv, half, _cen in R15_PARTS:
+            c_pos, M, _ = fk[name]
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    for sz in (-1, 1):
+                        v = _mv(M, (sx * half[0], sy * half[1], sz * half[2]))
+                        pts.append((c_pos[0] + v[0], c_pos[1] + v[1], c_pos[2] + v[2]))
+        head = fk["Head"][0]
+        return pts, head
     T = _euler(eul["Torso"])
     pts = []
     for sx in (-1, 1):
@@ -491,8 +813,19 @@ def body_points(eul):
     return pts, head
 
 
-def lowest_point(eul):
-    """Lowest z of the posed body in root space (root at the feet, torso centre at z=3) for ground contact."""
+def lowest_point(eul, rig="R6"):
+    """Lowest z of the posed body in root space (root at the feet) for ground contact."""
+    if rig == "R15" or "LowerTorso" in eul:
+        fk = _r15_fk(eul)
+        low = 1e9
+        for name, _par, _piv, half, _cen in R15_PARTS:
+            c_pos, M, _ = fk[name]
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    for sz in (-1, 1):
+                        z = c_pos[2] + _mv(M, (sx * half[0], sy * half[1], sz * half[2]))[2]
+                        low = min(low, z)
+        return low
     T = _euler(eul["Torso"])
     low = 1e9
     # torso box 2 x 1 x 2
@@ -681,6 +1014,7 @@ class Scene:
         extra = {"look": self.look} if self.look else {}
         return dict(name=self.name, fps=fps, set=self.set, frames=frames, **extra, joint_order=JOINT_ORDER,
                     actors={a.name: a.avatar for a in self.actors},
+                    rigs={a.name: a.rig for a in self.actors},
                     captions=self.captions, effects=self.effects, props=self.props, events=self.events(),
                     held={a.name: a.held for a in self.actors if getattr(a, "held", None)})
 
