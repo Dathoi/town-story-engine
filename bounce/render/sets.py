@@ -391,16 +391,16 @@ def _noise_mat(name, c1, c2, scale=40.0, rough=0.85, speck=None, speck_scale=260
 TEX = os.path.join(ROOT, "assets", "textures")
 
 
-def tex_mat(name, kind, tile=10.0, tint="#ffffff", tint_mix=0.0, bright=1.0, rough=0.85, normal=0.6):
-    """Image-textured ground (assets/textures/<kind>_col.jpg + _nrm.jpg, CC0), tiled every `tile` studs in object
-    space (planes/batches sit at the origin, so this is world space), optionally tinted toward a Roblox colour."""
+def tex_mat(name, kind, tile=10.0, tint="#ffffff", tint_mix=0.0, bright=1.0, rough=0.85, normal=0.6,
+            rough_range=None, spec=0.25):
+    """Image-textured ground (assets/textures/<kind>_col.jpg + _nrm.jpg), with optional procedural PBR roughness."""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
     b = nt.nodes["Principled BSDF"]
     b.inputs["Roughness"].default_value = rough
     try:
-        b.inputs["Specular IOR Level"].default_value = 0.25
+        b.inputs["Specular IOR Level"].default_value = spec
     except KeyError:
         pass
     tc = nt.nodes.new("ShaderNodeTexCoord")
@@ -425,6 +425,29 @@ def tex_mat(name, kind, tile=10.0, tint="#ffffff", tint_mix=0.0, bright=1.0, rou
         nt.links.new(out, bc.inputs["Color"])
         out = bc.outputs["Color"]
     nt.links.new(out, b.inputs["Base Color"])
+
+    if rough_range is not None:
+        bw = nt.nodes.new("ShaderNodeRGBToBW")
+        nt.links.new(col.outputs["Color"], bw.inputs["Color"])
+        nz = nt.nodes.new("ShaderNodeTexNoise")
+        nz.inputs["Scale"].default_value = 0.35
+        nz.inputs["Detail"].default_value = 2.0
+        nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+        mix_r = nt.nodes.new("ShaderNodeMix")
+        mix_r.data_type = "FLOAT"
+        mix_r.inputs[0].default_value = 0.35
+        nt.links.new(bw.outputs["Val"], mix_r.inputs[2])
+        nt.links.new(nz.outputs["Fac"], mix_r.inputs[3])
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.clamp = True
+        mr.inputs["From Min"].default_value = 0.15
+        mr.inputs["From Max"].default_value = 0.85
+        # Darker crevices/grout -> rougher (r_high); smooth sunlit highlights -> lower roughness (r_low)
+        mr.inputs["To Min"].default_value = rough_range[1]
+        mr.inputs["To Max"].default_value = rough_range[0]
+        nt.links.new(mix_r.outputs[0], mr.inputs["Value"])
+        nt.links.new(mr.outputs["Result"], b.inputs["Roughness"])
+
     np_ = os.path.join(TEX, kind + "_nrm.jpg")
     if normal and os.path.exists(np_):
         nm = nt.nodes.new("ShaderNodeTexImage")
@@ -439,15 +462,18 @@ def tex_mat(name, kind, tile=10.0, tint="#ffffff", tint_mix=0.0, bright=1.0, rou
 
 
 def grass_mat(name="grass"):
-    return tex_mat(name, "grass", tile=9.0, tint="#7fd13b", tint_mix=0.5, bright=1.28, rough=0.95, normal=0.8)
+    return tex_mat(name, "grass", tile=9.0, tint="#7fd13b", tint_mix=0.5, bright=1.28,
+                   rough=0.88, normal=0.8, rough_range=(0.85, 0.92), spec=0.18)
 
 
 def concrete_mat(name="concrete", tint="#c9c5cf"):
-    return tex_mat(name, "concrete", tile=12.0, tint=tint, tint_mix=0.25, bright=1.0, rough=0.9, normal=0.5)
+    return tex_mat(name, "concrete", tile=12.0, tint=tint, tint_mix=0.25, bright=1.0,
+                   rough=0.84, normal=0.5, rough_range=(0.78, 0.88), spec=0.28)
 
 
 def asphalt_mat(name="asphalt"):
-    return tex_mat(name, "asphalt", tile=10.0, tint="#44444c", tint_mix=0.2, bright=1.0, rough=0.85, normal=0.5)
+    return tex_mat(name, "asphalt", tile=10.0, tint="#44444c", tint_mix=0.2, bright=1.0,
+                   rough=0.73, normal=0.5, rough_range=(0.65, 0.80), spec=0.35)
 
 
 def _brick_mat(name="brick", c1="#a66a5c", c2="#97604f", mortar="#d4c6c0", scale=1.7):
@@ -1032,8 +1058,362 @@ def _place_proto(meshes, loc, yaw=0.0, scale=1.0, shadows=True, name="inst"):
     return obs
 
 
+def _scale_hex(h, mult=1.0):
+    h = h.lstrip("#")
+    vals = [max(0, min(255, int(round(int(h[i:i + 2], 16) * mult)))) for i in (0, 2, 4)]
+    return "#%02x%02x%02x" % tuple(vals)
+
+
+def _pbr_stucco_mat(name, color_hex, rough_min=0.76, rough_max=0.88, bump=0.075):
+    """Bright sunlit anime painted stucco: fine plaster micro-noise, roughness 0.76-0.88, subtle corner AO."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    try:
+        b.inputs["Specular IOR Level"].default_value = 0.24
+    except KeyError:
+        pass
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 11.0
+    nz.inputs["Detail"].default_value = 4.5
+    nz.inputs["Roughness"].default_value = 0.55
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+
+    # Tiny +-3% plaster brightness variation so sunlit walls stay bright & clean
+    mix_col = nt.nodes.new("ShaderNodeMix")
+    mix_col.data_type = "RGBA"
+    mix_col.inputs[0].default_value = 0.08
+    mix_col.inputs[6].default_value = hexcol(color_hex)
+    mix_col.inputs[7].default_value = hexcol(_scale_hex(color_hex, 0.91))
+    nt.links.new(nz.outputs["Fac"], mix_col.inputs[0])
+
+    # Subtle Ambient Occlusion corner darkening (corners ~84% brightness)
+    ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+    ao.samples = 4
+    ao.only_local = True
+    ao.inputs["Distance"].default_value = 1.8
+    ao_mr = nt.nodes.new("ShaderNodeMapRange")
+    ao_mr.clamp = True
+    ao_mr.inputs["From Min"].default_value = 0.0
+    ao_mr.inputs["From Max"].default_value = 1.0
+    ao_mr.inputs["To Min"].default_value = 0.82
+    ao_mr.inputs["To Max"].default_value = 1.0
+    nt.links.new(ao.outputs["AO"], ao_mr.inputs["Value"])
+
+    ao_tint = nt.nodes.new("ShaderNodeMix")
+    ao_tint.data_type = "RGBA"
+    ao_tint.blend_type = "MULTIPLY"
+    ao_tint.inputs[0].default_value = 1.0
+    nt.links.new(mix_col.outputs[2], ao_tint.inputs[6])
+    # Cool sunlit corner tint factor
+    comb_ao = nt.nodes.new("ShaderNodeCombineColor")
+    nt.links.new(ao_mr.outputs["Result"], comb_ao.inputs["Red"])
+    nt.links.new(ao_mr.outputs["Result"], comb_ao.inputs["Green"])
+    nt.links.new(ao_mr.outputs["Result"], comb_ao.inputs["Blue"])
+    nt.links.new(comb_ao.outputs["Color"], ao_tint.inputs[7])
+    nt.links.new(ao_tint.outputs[2], b.inputs["Base Color"])
+
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = rough_min
+    rmap.inputs["To Max"].default_value = rough_max
+    nt.links.new(nz.outputs["Fac"], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    bp.inputs["Distance"].default_value = 0.02
+    nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def _pbr_roof_mat(name, color_hex, rough_min=0.50, rough_max=0.62, bump=0.22):
+    """Procedural tile/shingle roof with per-tile subtle value shift, satin-matte roughness & stepped bump."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    try:
+        b.inputs["Specular IOR Level"].default_value = 0.42
+    except KeyError:
+        pass
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(tc.outputs["Object"], sep.inputs[0])
+    add = nt.nodes.new("ShaderNodeMath")
+    add.operation = "ADD"
+    nt.links.new(sep.outputs["X"], add.inputs[0])
+    nt.links.new(sep.outputs["Y"], add.inputs[1])
+    mul_z = nt.nodes.new("ShaderNodeMath")
+    mul_z.operation = "MULTIPLY"
+    mul_z.inputs[1].default_value = 2.1
+    nt.links.new(sep.outputs["Z"], mul_z.inputs[0])
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    nt.links.new(add.outputs[0], comb.inputs["X"])
+    nt.links.new(mul_z.outputs[0], comb.inputs["Y"])
+
+    br = nt.nodes.new("ShaderNodeTexBrick")
+    br.offset = 0.5
+    br.inputs["Scale"].default_value = 1.5
+    br.inputs["Mortar Size"].default_value = 0.024
+    br.inputs["Mortar Smooth"].default_value = 0.12
+    br.inputs["Brick Width"].default_value = 0.92
+    br.inputs["Row Height"].default_value = 0.46
+    br.inputs["Color1"].default_value = hexcol(color_hex)
+    br.inputs["Color2"].default_value = hexcol(_scale_hex(color_hex, 1.12))
+    br.inputs["Mortar"].default_value = hexcol(_scale_hex(color_hex, 0.72))
+    nt.links.new(comb.outputs[0], br.inputs["Vector"])
+    nt.links.new(br.outputs["Color"], b.inputs["Base Color"])
+
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 7.5
+    nz.inputs["Detail"].default_value = 3.0
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = rough_min
+    rmap.inputs["To Max"].default_value = rough_max
+    nt.links.new(nz.outputs["Fac"], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    bp.inputs["Distance"].default_value = 0.03
+    nt.links.new(br.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def _pbr_stone_mat(name, color_hex, rough_min=0.80, rough_max=0.90, bump=0.12):
+    """Matte concrete/stone mineral grain (Noise + Voronoi), roughness 0.80-0.90, gentle bump."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    try:
+        b.inputs["Specular IOR Level"].default_value = 0.24
+    except KeyError:
+        pass
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 4.2
+    nz.inputs["Detail"].default_value = 5.0
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    vor = nt.nodes.new("ShaderNodeTexVoronoi")
+    vor.inputs["Scale"].default_value = 14.0
+    nt.links.new(tc.outputs["Object"], vor.inputs["Vector"])
+
+    grain = nt.nodes.new("ShaderNodeMix")
+    grain.data_type = "FLOAT"
+    grain.inputs[0].default_value = 0.35
+    nt.links.new(nz.outputs["Fac"], grain.inputs[2])
+    nt.links.new(vor.outputs["Distance"], grain.inputs[3])
+
+    mix_col = nt.nodes.new("ShaderNodeMix")
+    mix_col.data_type = "RGBA"
+    mix_col.inputs[6].default_value = hexcol(color_hex)
+    mix_col.inputs[7].default_value = hexcol(_scale_hex(color_hex, 0.86))
+    nt.links.new(grain.outputs[0], mix_col.inputs[0])
+    nt.links.new(mix_col.outputs[2], b.inputs["Base Color"])
+
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = rough_min
+    rmap.inputs["To Max"].default_value = rough_max
+    nt.links.new(grain.outputs[0], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    bp.inputs["Distance"].default_value = 0.02
+    nt.links.new(grain.outputs[0], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def _pbr_wood_mat(name, color_hex, rough_min=0.55, rough_max=0.70, bump=0.12, scale=4.5, band_dir="Z"):
+    """Stretched Wave + Noise wood grain, directional bump & satin-to-matte roughness."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    try:
+        b.inputs["Specular IOR Level"].default_value = 0.32
+    except KeyError:
+        pass
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (1.8, 1.8, 0.35)
+    nt.links.new(tc.outputs["Object"], mp.inputs["Vector"])
+
+    wv = nt.nodes.new("ShaderNodeTexWave")
+    wv.wave_type = "BANDS"
+    wv.bands_direction = band_dir
+    wv.inputs["Scale"].default_value = scale
+    wv.inputs["Distortion"].default_value = 4.2
+    wv.inputs["Detail"].default_value = 3.0
+    nt.links.new(mp.outputs["Vector"], wv.inputs["Vector"])
+
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = scale * 2.5
+    nz.inputs["Detail"].default_value = 4.0
+    nt.links.new(mp.outputs["Vector"], nz.inputs["Vector"])
+
+    pat = nt.nodes.new("ShaderNodeMix")
+    pat.data_type = "FLOAT"
+    pat.inputs[0].default_value = 0.35
+    nt.links.new(wv.outputs["Fac"], pat.inputs[2])
+    nt.links.new(nz.outputs["Fac"], pat.inputs[3])
+
+    mix_col = nt.nodes.new("ShaderNodeMix")
+    mix_col.data_type = "RGBA"
+    mix_col.inputs[6].default_value = hexcol(color_hex)
+    mix_col.inputs[7].default_value = hexcol(_scale_hex(color_hex, 0.80))
+    nt.links.new(pat.outputs[0], mix_col.inputs[0])
+    nt.links.new(mix_col.outputs[2], b.inputs["Base Color"])
+
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = rough_min
+    rmap.inputs["To Max"].default_value = rough_max
+    nt.links.new(pat.outputs[0], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    bp.inputs["Distance"].default_value = 0.015
+    nt.links.new(pat.outputs[0], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def _pbr_glass_mat(name="anime_win_glass", color_hex="#18324e"):
+    """Architectural deep sky-tinted dark-blue window glass (IOR 1.45, roughness 0.06-0.10, crisp sky glint)."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = hexcol(color_hex)
+    b.inputs["IOR"].default_value = 1.45
+    b.inputs["Emission Color"].default_value = hexcol("#285585")
+    b.inputs["Emission Strength"].default_value = 0.08
+    try:
+        b.inputs["Specular IOR Level"].default_value = 0.78
+    except KeyError:
+        pass
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 1.8
+    nz.inputs["Detail"].default_value = 2.0
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = 0.06
+    rmap.inputs["To Max"].default_value = 0.10
+    nt.links.new(nz.outputs["Fac"], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+    return m
+
+
+def _pbr_metal_mat(name, color_hex, rough_min=0.28, rough_max=0.42, metallic=0.90):
+    """True PBR brushed metal (Metallic 0.85-0.95, micro-roughness 0.28-0.42)."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = hexcol(color_hex)
+    b.inputs["Metallic"].default_value = metallic
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (1.0, 6.0, 1.0)
+    nt.links.new(tc.outputs["Object"], mp.inputs["Vector"])
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 16.0
+    nz.inputs["Detail"].default_value = 3.5
+    nt.links.new(mp.outputs["Vector"], nz.inputs["Vector"])
+
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = rough_min
+    rmap.inputs["To Max"].default_value = rough_max
+    nt.links.new(nz.outputs["Fac"], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = 0.04
+    bp.inputs["Distance"].default_value = 0.01
+    nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def _pbr_trim_mat(name, color_hex):
+    """Crisp satin-matte painted white architectural trim with subtle corner AO."""
+    return _pbr_stucco_mat(name, color_hex, rough_min=0.48, rough_max=0.58, bump=0.03)
+
+
+def _pbr_foliage_mat(name, c_bot, c_top, z0=4.2, z1=8.8, subsurface=0.20, sakura=False):
+    """Stylized sunlit anime foliage/sakura PBR: Z gradient, painterly roughness 0.68-0.80, warm SSS."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    try:
+        b.inputs["Specular IOR Level"].default_value = 0.22
+        b.inputs["Subsurface Weight"].default_value = subsurface
+        b.inputs["Subsurface Scale"].default_value = 0.14
+        b.inputs["Subsurface Radius"].default_value = (1.0, 0.65, 0.75) if sakura else (0.75, 1.0, 0.40)
+    except KeyError:
+        pass
+
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(tc.outputs["Object"], sep.inputs[0])
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 2.4
+    nz.inputs["Detail"].default_value = 3.0
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+
+    # Softly perturb vertical gradient with large organic noise
+    z_mr = nt.nodes.new("ShaderNodeMapRange")
+    z_mr.clamp = True
+    z_mr.inputs["From Min"].default_value = z0
+    z_mr.inputs["From Max"].default_value = z1
+    nt.links.new(sep.outputs["Z"], z_mr.inputs["Value"])
+
+    g_mix = nt.nodes.new("ShaderNodeMix")
+    g_mix.data_type = "FLOAT"
+    g_mix.inputs[0].default_value = 0.25
+    nt.links.new(z_mr.outputs["Result"], g_mix.inputs[2])
+    nt.links.new(nz.outputs["Fac"], g_mix.inputs[3])
+
+    mix_col = nt.nodes.new("ShaderNodeMix")
+    mix_col.data_type = "RGBA"
+    mix_col.inputs[6].default_value = hexcol(c_bot)
+    mix_col.inputs[7].default_value = hexcol(c_top)
+    nt.links.new(g_mix.outputs[0], mix_col.inputs[0])
+    nt.links.new(mix_col.outputs[2], b.inputs["Base Color"])
+
+    rmap = nt.nodes.new("ShaderNodeMapRange")
+    rmap.clamp = True
+    rmap.inputs["To Min"].default_value = 0.68
+    rmap.inputs["To Max"].default_value = 0.80
+    nt.links.new(nz.outputs["Fac"], rmap.inputs["Value"])
+    nt.links.new(rmap.outputs["Result"], b.inputs["Roughness"])
+
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = 0.06
+    bp.inputs["Distance"].default_value = 0.02
+    nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
 def _anime_house_materials():
-    """Shared structural materials + 4 sunlit anime stucco/roof palettes."""
+    """Shared PBR structural materials + 4 sunlit anime stucco/roof palettes."""
     palettes = [
         ("#f4efe6", "#33415c", "#9ea4ae", "#f8f8f6", "#b67247"),  # ivory + slate-blue
         ("#f7f3ea", "#b85d43", "#a6a29b", "#faf7f0", "#8c5336"),  # pale cream + warm terracotta
@@ -1041,19 +1421,19 @@ def _anime_house_materials():
         ("#f3ede2", "#3d5a52", "#9a9b96", "#f7f5ef", "#9c5e3b"),  # warm sand + sage-slate
     ]
     shared = dict(
-        glass=mat("anime_win_glass", "#223b56", rough=0.10, emit=0.06, spec=0.85),
-        metal=mat("anime_metal", "#434a54", rough=0.45, spec=0.55),
-        lantern=emit_mat("anime_porch_lantern", "#ffe3a8", strength=2.6),
-        stoop=mat("anime_stoop", "#cac6ce", rough=0.88, spec=0.2),
+        glass=_pbr_glass_mat("anime_win_glass", "#18324e"),
+        metal=_pbr_metal_mat("anime_metal", "#454c57", rough_min=0.28, rough_max=0.40, metallic=0.90),
+        lantern=emit_mat("anime_porch_lantern", "#ffe3a8", strength=3.2),
+        stoop=_pbr_stone_mat("anime_stoop", "#cac6ce", rough_min=0.80, rough_max=0.90, bump=0.11),
     )
     sets = []
     for i, (wall, roof, plinth, trim, door) in enumerate(palettes):
         sets.append(dict(
-            wall=mat(f"anime_wall_{i}", wall, rough=0.84, spec=0.2),
-            roof=mat(f"anime_roof_{i}", roof, rough=0.58, spec=0.38),
-            plinth=mat(f"anime_plinth_{i}", plinth, rough=0.88, spec=0.22),
-            trim=mat(f"anime_trim_{i}", trim, rough=0.55, spec=0.35),
-            door=mat(f"anime_door_{i}", door, rough=0.62, spec=0.32),
+            wall=_pbr_stucco_mat(f"anime_wall_{i}", wall),
+            roof=_pbr_roof_mat(f"anime_roof_{i}", roof),
+            plinth=_pbr_stone_mat(f"anime_plinth_{i}", plinth),
+            trim=_pbr_trim_mat(f"anime_trim_{i}", trim),
+            door=_pbr_wood_mat(f"anime_door_{i}", door, rough_min=0.55, rough_max=0.68, bump=0.12),
             **shared,
         ))
     return sets
@@ -1249,20 +1629,22 @@ def _anime_neighbor_house_proto(idx, pal, style="two_story"):
 
 
 def _anime_tree_proto(variant="green_a"):
-    """Curved matte brown trunk + forked limbs + asymmetric organic two-tone sunlit anime canopy."""
+    """Curved matte brown bark trunk + forked limbs + two-tone PBR sunlit anime canopy with warm SSS."""
     P = _Proto(f"anime_tree_{variant}")
-    trunk_m = mat("anime_trunk", "#6b4c39", rough=0.88, spec=0.18)
+    trunk_m = bpy.data.materials.get("anime_trunk") or _pbr_wood_mat(
+        "anime_trunk", "#6b4c39", rough_min=0.78, rough_max=0.86, bump=0.14, scale=5.5
+    )
     if variant == "sakura":
-        top_m = mat("sakura_top", "#ffc9d8", rough=0.84, spec=0.16)
-        bot_m = mat("sakura_bot", "#e685a3", rough=0.88, spec=0.14)
+        top_m = _pbr_foliage_mat("sakura_top", "#f6a6be", "#ffd6e2", z0=5.6, z1=8.6, subsurface=0.24, sakura=True)
+        bot_m = _pbr_foliage_mat("sakura_bot", "#dc7294", "#ee94b0", z0=4.2, z1=6.3, subsurface=0.18, sakura=True)
         lean_x, lean_y = 0.25, -0.10
     elif variant == "green_b":
-        top_m = mat("anime_leaf_top_b", "#7fd053", rough=0.84, spec=0.16)
-        bot_m = mat("anime_leaf_bot_b", "#398243", rough=0.88, spec=0.14)
+        top_m = _pbr_foliage_mat("anime_leaf_top_b", "#6cc04b", "#8be05f", z0=5.6, z1=8.6, subsurface=0.22)
+        bot_m = _pbr_foliage_mat("anime_leaf_bot_b", "#2e6d36", "#449449", z0=4.2, z1=6.3, subsurface=0.16)
         lean_x, lean_y = -0.22, 0.14
     else:
-        top_m = mat("anime_leaf_top", "#76c84d", rough=0.84, spec=0.16)
-        bot_m = mat("anime_leaf_bot", "#377e40", rough=0.88, spec=0.14)
+        top_m = _pbr_foliage_mat("anime_leaf_top", "#64b845", "#84d858", z0=5.6, z1=8.6, subsurface=0.22)
+        bot_m = _pbr_foliage_mat("anime_leaf_bot", "#2c6a34", "#418f46", z0=4.2, z1=6.3, subsurface=0.16)
         lean_x, lean_y = 0.18, 0.08
 
     # Curved multi-segment trunk + 3 upper fork limbs
@@ -1310,10 +1692,10 @@ def _anime_tree_proto(variant="green_a"):
 
 
 def _anime_bush_proto():
-    """Clustered two-tone anime shrub/hedge unit (~2.4 wide x 1.5 tall)."""
+    """Clustered two-tone anime shrub/hedge unit (~2.4 wide x 1.5 tall) with soft PBR SSS."""
     P = _Proto("anime_bush")
-    top_m = mat("anime_bush_top", "#76c84d", rough=0.85, spec=0.15)
-    bot_m = mat("anime_bush_bot", "#377e40", rough=0.88, spec=0.13)
+    top_m = _pbr_foliage_mat("anime_bush_top", "#65b846", "#83d657", z0=0.55, z1=1.40, subsurface=0.20)
+    bot_m = _pbr_foliage_mat("anime_bush_bot", "#2d6b34", "#428f47", z0=0.05, z1=0.85, subsurface=0.15)
     for i, (c, r) in enumerate([
         ((0.0, 0.0, 0.55), (1.15, 0.95, 0.68)),
         ((-0.85, 0.12, 0.48), (0.85, 0.78, 0.56)),
@@ -1330,11 +1712,11 @@ def _anime_bush_proto():
 
 
 def _anime_lamp_proto():
-    """Proportional 11.5-stud suburban Japanese streetlamp."""
+    """Proportional 11.5-stud suburban Japanese streetlamp with PBR metallic post."""
     P = _Proto("anime_lamp")
-    post = mat("lamp_post", "#2d3542", rough=0.45, spec=0.55)
-    head = emit_mat("lamp_head", "#fff3cf", strength=1.6)
-    shade = mat("lamp_shade", "#e5eaef", rough=0.35, spec=0.5)
+    post = _pbr_metal_mat("lamp_post", "#323a47", rough_min=0.28, rough_max=0.40, metallic=0.90)
+    head = emit_mat("lamp_head", "#fff3cf", strength=1.8)
+    shade = _pbr_metal_mat("lamp_shade", "#dce2e8", rough_min=0.28, rough_max=0.38, metallic=0.85)
     P.cyl((0.0, 0.0, 0.0), (0.0, 0.0, 0.75), 0.30, 0.22, post, sides=10, smooth=True)
     P.cyl((0.0, 0.0, 0.75), (0.0, 0.0, 10.6), 0.15, 0.11, post, sides=10, smooth=True)
     P.cyl((0.0, 0.0, 10.55), (0.0, 1.55, 11.15), 0.11, 0.09, post, sides=8, smooth=True)
@@ -1344,11 +1726,15 @@ def _anime_lamp_proto():
 
 
 def _anime_pole_proto(height=16.5):
-    """Slender Japanese/suburban concrete utility pole with crossarms & insulators."""
+    """Slender Japanese/suburban concrete utility pole with PBR metallic hardware & ceramic insulators."""
     P = _Proto(f"anime_pole_{int(height)}")
-    conc = mat("pole_conc", "#b8bcc2", rough=0.82, spec=0.22)
-    steel = mat("pole_steel", "#39404a", rough=0.48, spec=0.5)
-    ins = mat("pole_ins", "#e8edf2", rough=0.3, spec=0.6)
+    conc = bpy.data.materials.get("pole_conc") or _pbr_stone_mat(
+        "pole_conc", "#b8bcc2", rough_min=0.80, rough_max=0.90, bump=0.10
+    )
+    steel = bpy.data.materials.get("pole_steel") or _pbr_metal_mat(
+        "pole_steel", "#3e4550", rough_min=0.30, rough_max=0.42, metallic=0.90
+    )
+    ins = bpy.data.materials.get("pole_ins") or mat("pole_ins", "#eef3f8", rough=0.18, spec=0.7)
     P.cyl((0.0, 0.0, 0.0), (0.0, 0.0, height), 0.28, 0.16, conc, sides=10, smooth=True)
     P.cyl((0.0, 0.0, height - 4.8), (0.0, 0.0, height - 3.3), 0.38, 0.38, steel, sides=10, smooth=True)
     for zarm in (height - 2.6, height - 1.0):
@@ -1359,9 +1745,11 @@ def _anime_pole_proto(height=16.5):
 
 
 def _anime_fence_proto(span=4.4):
-    """Low knee-to-hip white wood yard fence span (`span` wide x 1.85 tall) with end posts on both ends."""
+    """Low knee-to-hip painted wood yard fence span (`span` wide x 1.85 tall) with PBR wood grain."""
     P = _Proto(f"anime_fence_{span:.1f}")
-    wood = mat("anime_fence_wood", "#f3f1eb", rough=0.72, spec=0.25)
+    wood = bpy.data.materials.get("anime_fence_wood") or _pbr_wood_mat(
+        "anime_fence_wood", "#f3f1eb", rough_min=0.58, rough_max=0.70, bump=0.08, scale=4.0
+    )
     hw = span / 2.0
     for px in (-hw, hw):
         P.box((px, 0.0, 1.00), (0.24, 0.24, 2.00), wood)
@@ -1382,7 +1770,7 @@ def _driveway_set(rng):
     concrete = concrete_mat("concrete", "#c6c1ca")
     asphalt = asphalt_mat("asphalt")
     sidewalk = concrete_mat("sidewalk", "#d5d2d8")
-    curb_m = mat("curb_conc", "#ccc8d0", rough=0.84, spec=0.25)
+    curb_m = _pbr_stone_mat("curb_conc", "#ccc8d0", rough_min=0.80, rough_max=0.90, bump=0.11)
     mulch = _noise_mat("mulch", "#663928", "#794531", scale=90.0, rough=0.95, bump=0.4)
     yellow = mat("yline", "#f2c434", 0.55)
     white = mat("white", "#f4f5f6", 0.52)
@@ -1446,9 +1834,9 @@ def _driveway_set(rng):
 
     # Waist-high mailbox near driveway corner (Gojo body ~5.2 -> mailbox top ~3.05)
     Mb = Batch("mailbox")
-    mb_post = mat("mb_post", "#3a3532", rough=0.75)
-    mb_box = mat("mb_box", "#364f6b", rough=0.45, spec=0.45)
-    mb_flag = mat("mb_flag", "#d94e41", rough=0.5)
+    mb_post = _pbr_wood_mat("mb_post", "#4a382b", rough_min=0.62, rough_max=0.72, bump=0.12)
+    mb_box = _pbr_metal_mat("mb_box", "#36506e", rough_min=0.28, rough_max=0.38, metallic=0.88)
+    mb_flag = _pbr_metal_mat("mb_flag", "#d94e41", rough_min=0.30, rough_max=0.40, metallic=0.85)
     Mb.box((9.5, 20.1, 1.25), (0.28, 0.28, 2.50), mb_post)
     Mb.box((9.5, 20.22, 2.75), (0.66, 1.22, 0.64), mb_box)
     Mb.box((9.86, 20.10, 2.95), (0.08, 0.14, 0.42), mb_flag)
