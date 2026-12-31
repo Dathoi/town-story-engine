@@ -1,4 +1,4 @@
-﻿"""Sets, looks, props and effects for the bounce renderer (Blender side).
+"""Sets, looks, props and effects for the bounce renderer (Blender side).
 
 Looks (LOOKS, chosen per set in SET_LOOK, overridable from bake.json "look" or --look):
     day       Roblox Future daylight: warm sun (2 deg penumbra), blue-violet ambient, bloom 0.3, sat 1.1x,
@@ -35,12 +35,15 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 
 LOOKS = {
     "day": dict(
-        exposure=0.0, sat=1.1, contrast=0.04, lift=(0.0, 0.0, 0.0),
-        bloom=0.3, bloom_threshold=0.9, bloom_size=0.55,
-        haze=dict(color="#cfe6f4", start=60.0, scale=160.0, max=0.72),
-        dof=((18.0, 0.0), (10.0, 3.0), (5.5, 6.0)),           # (framed height studs, background blur px @540)
-        sun=dict(energy=2.75, elev=52.0, az=-38.0, color="#fff1dc", angle=2.0),
-        ambient=dict(color="#a7aef0", strength=0.62),
+        exposure=0.04, sat=1.08, contrast=0.04, lift=(0.0, 0.0, 0.0),
+        bloom=0.28, bloom_threshold=0.92, bloom_size=0.5,
+        haze=dict(color="#d4ebfa", start=75.0, scale=180.0, max=0.68),
+        dof=((18.0, 0.0), (10.0, 0.45), (5.5, 1.1)),           # subtle scenic separation; keeps town crisp
+        dof_min=4.5,                                            # f/4.5+ so houses/sakura/wires stay clean
+        sky=[(0.0, "#dff2fc"), (0.07, "#a8dcf8"), (0.28, "#4c9ef0"), (0.72, "#2270de")],
+        clouds=[(0.52, "#d8e6f6"), (0.74, "#ffffff")],
+        sun=dict(energy=3.0, elev=48.0, az=-42.0, color="#fff4df", angle=1.8),
+        ambient=dict(color="#98b8f5", strength=0.66),
     ),
     "night": dict(
         # measured on slap f10/f45: floor (88,196,72) = the plain baseplate colour fully lit, sky (3,12,22),
@@ -895,128 +898,648 @@ def _baseplate_set(rng, night):
             point((x, y, 1.6), "#ff5ae0", 900.0, 0.3)
 
 
+class _Proto:
+    """Reusable multi-material mesh builder for fast EEVEE instancing."""
+
+    def __init__(self, name):
+        self.name = name
+        self.parts = {}   # material -> (verts, faces, smooth)
+
+    def _buf(self, m, smooth=False):
+        return self.parts.setdefault(m, ([], [], smooth))
+
+    def box(self, center, size, material, yaw=0.0, pitch=0.0, roll=0.0, smooth=False):
+        cx, cy, cz = center
+        sx, sy, sz = size[0] / 2.0, size[1] / 2.0, size[2] / 2.0
+        vs, fs, _ = self._buf(material, smooth)
+        o = len(vs)
+        eul = Vector((0.0, 0.0, 0.0))
+        from mathutils import Euler
+        R = Euler((math.radians(roll), math.radians(pitch), math.radians(yaw)), "XYZ").to_matrix()
+        for x, y, z in ((-sx, -sy, -sz), (sx, -sy, -sz), (sx, sy, -sz), (-sx, sy, -sz),
+                        (-sx, -sy, sz), (sx, -sy, sz), (sx, sy, sz), (-sx, sy, sz)):
+            p = R @ Vector((x, y, z))
+            vs.append((cx + p.x, cy + p.y, cz + p.z))
+        for f in ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)):
+            fs.append(tuple(o + i for i in f))
+
+    def wedge_x(self, cx, cy, z0, w, d, rise, material):
+        """Gable triangular prism extruded along Y (depth d), pitched symmetrically across X width w."""
+        vs, fs, _ = self._buf(material, False)
+        o = len(vs)
+        hw, hd = w / 2.0, d / 2.0
+        pts = [
+            (cx - hw, cy - hd, z0), (cx + hw, cy - hd, z0), (cx, cy - hd, z0 + rise),
+            (cx - hw, cy + hd, z0), (cx + hw, cy + hd, z0), (cx, cy + hd, z0 + rise),
+        ]
+        vs.extend(pts)
+        fs.extend([
+            (o + 0, o + 1, o + 2),
+            (o + 5, o + 4, o + 3),
+            (o + 0, o + 3, o + 4, o + 1),
+            (o + 1, o + 4, o + 5, o + 2),
+            (o + 2, o + 5, o + 3, o + 0),
+        ])
+
+    def wedge_y(self, cx, cy, z0, w, d, rise, material):
+        """Gable triangular prism extruded along X (width w), pitched symmetrically across Y depth d."""
+        vs, fs, _ = self._buf(material, False)
+        o = len(vs)
+        hw, hd = w / 2.0, d / 2.0
+        pts = [
+            (cx - hw, cy - hd, z0), (cx - hw, cy + hd, z0), (cx - hw, cy, z0 + rise),
+            (cx + hw, cy - hd, z0), (cx + hw, cy + hd, z0), (cx + hw, cy, z0 + rise),
+        ]
+        vs.extend(pts)
+        fs.extend([
+            (o + 0, o + 2, o + 1),
+            (o + 3, o + 4, o + 5),
+            (o + 0, o + 1, o + 4, o + 3),
+            (o + 1, o + 2, o + 5, o + 4),
+            (o + 2, o + 0, o + 3, o + 5),
+        ])
+
+    def cyl(self, p0, p1, r0, r1, material, sides=8, smooth=True, cap=True):
+        """Tapered tube between arbitrary 3D points p0 and p1."""
+        vs, fs, _ = self._buf(material, smooth)
+        a0, a1 = Vector(p0), Vector(p1)
+        ax = a1 - a0
+        if ax.length < 1e-6:
+            return
+        zdir = ax.normalized()
+        up = Vector((0.0, 0.0, 1.0)) if abs(zdir.z) < 0.95 else Vector((1.0, 0.0, 0.0))
+        xdir = zdir.cross(up).normalized()
+        ydir = zdir.cross(xdir).normalized()
+        o = len(vs)
+        for pt, r in ((a0, r0), (a1, r1)):
+            for k in range(sides):
+                ang = 2.0 * math.pi * k / sides
+                off = (xdir * math.cos(ang) + ydir * math.sin(ang)) * r
+                p = pt + off
+                vs.append((p.x, p.y, p.z))
+        for k in range(sides):
+            k2 = (k + 1) % sides
+            fs.append((o + k, o + k2, o + sides + k2, o + sides + k))
+        if cap:
+            fs.append(tuple(o + k for k in reversed(range(sides))))
+            fs.append(tuple(o + sides + k for k in range(sides)))
+
+    def lobe(self, center, radii, material, seed=0, amp=0.14, subdiv=2):
+        """Organic softly sculpted foliage lobe using smoothed icosphere."""
+        import bmesh
+        vs, fs, _ = self._buf(material, True)
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=subdiv, radius=1.0)
+        cx, cy, cz = center
+        rx, ry, rz = radii
+        o = len(vs)
+        for v in bm.verts:
+            co = v.co
+            wob = 1.0 + amp * (
+                math.sin(co.x * 3.1 + seed * 1.7) * math.cos(co.y * 2.7 - seed)
+                + 0.5 * math.sin(co.z * 3.9 + seed * 2.3)
+            )
+            vs.append((cx + co.x * rx * wob, cy + co.y * ry * wob, cz + co.z * rz * wob))
+        for f in bm.faces:
+            fs.append(tuple(o + v.index for v in f.verts))
+        bm.free()
+
+    def build_meshes(self):
+        meshes = []
+        for idx, (m, (vs, fs, sm)) in enumerate(self.parts.items()):
+            me = bpy.data.meshes.new(f"{self.name}_{idx}")
+            me.from_pydata(vs, [], fs)
+            me.materials.append(m)
+            if sm:
+                for p in me.polygons:
+                    p.use_smooth = True
+            me.update()
+            meshes.append(me)
+        return meshes
+
+
+def _place_proto(meshes, loc, yaw=0.0, scale=1.0, shadows=True, name="inst"):
+    obs = []
+    rz = math.radians(yaw)
+    for me in meshes:
+        ob = _link(bpy.data.objects.new(name, me))
+        ob.location = loc
+        ob.rotation_euler = (0.0, 0.0, rz)
+        ob.scale = (scale, scale, scale)
+        if not shadows:
+            ob.visible_shadow = False
+        obs.append(ob)
+    return obs
+
+
+def _anime_house_materials():
+    """Shared structural materials + 4 sunlit anime stucco/roof palettes."""
+    palettes = [
+        ("#f4efe6", "#33415c", "#9ea4ae", "#f8f8f6", "#b67247"),  # ivory + slate-blue
+        ("#f7f3ea", "#b85d43", "#a6a29b", "#faf7f0", "#8c5336"),  # pale cream + warm terracotta
+        ("#eaecef", "#2c3545", "#8e95a0", "#f5f6f8", "#a6683e"),  # warm gray-white + charcoal-navy
+        ("#f3ede2", "#3d5a52", "#9a9b96", "#f7f5ef", "#9c5e3b"),  # warm sand + sage-slate
+    ]
+    shared = dict(
+        glass=mat("anime_win_glass", "#223b56", rough=0.10, emit=0.06, spec=0.85),
+        metal=mat("anime_metal", "#434a54", rough=0.45, spec=0.55),
+        lantern=emit_mat("anime_porch_lantern", "#ffe3a8", strength=2.6),
+        stoop=mat("anime_stoop", "#cac6ce", rough=0.88, spec=0.2),
+    )
+    sets = []
+    for i, (wall, roof, plinth, trim, door) in enumerate(palettes):
+        sets.append(dict(
+            wall=mat(f"anime_wall_{i}", wall, rough=0.84, spec=0.2),
+            roof=mat(f"anime_roof_{i}", roof, rough=0.58, spec=0.38),
+            plinth=mat(f"anime_plinth_{i}", plinth, rough=0.88, spec=0.22),
+            trim=mat(f"anime_trim_{i}", trim, rough=0.55, spec=0.35),
+            door=mat(f"anime_door_{i}", door, rough=0.62, spec=0.32),
+            **shared,
+        ))
+    return sets
+
+
+def _add_recessed_window(P, cx, cy, zc, w, h, yaw_deg, pal):
+    """Recessed multi-pane window mounted cleanly outside wall face with glossy blue glass & mullions."""
+    c, s = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    def pt(lx, ly, lz):
+        return (cx + lx * c - ly * s, cy + lx * s + ly * c, zc + lz)
+    # Recessed glossy dark-blue glass sitting cleanly outside wall surface (ly = +0.06)
+    P.box(pt(0.0, 0.06, 0.0), (w - 0.50, 0.12, h - 0.50), pal["glass"], yaw=yaw_deg)
+    # Outer white casing frame protruding past the glass (ly = 0..+0.34 -> 0.22-stud deep reveal!)
+    fw = 0.28
+    P.box(pt(-w / 2 + fw / 2, 0.17, 0.0), (fw, 0.34, h), pal["trim"], yaw=yaw_deg)
+    P.box(pt(w / 2 - fw / 2, 0.17, 0.0), (fw, 0.34, h), pal["trim"], yaw=yaw_deg)
+    P.box(pt(0.0, 0.17, h / 2 - fw / 2), (w, 0.34, fw), pal["trim"], yaw=yaw_deg)
+    P.box(pt(0.0, 0.17, -h / 2 + fw / 2), (w, 0.34, fw), pal["trim"], yaw=yaw_deg)
+    # Protruding lower sill ledge
+    P.box(pt(0.0, 0.24, -h / 2 - 0.06), (w + 0.55, 0.50, 0.26), pal["trim"], yaw=yaw_deg)
+    # Crisp vertical + horizontal mullions right in front of the glass (ly = +0.14)
+    P.box(pt(0.0, 0.14, 0.0), (0.16, 0.12, h - 0.48), pal["trim"], yaw=yaw_deg)
+    if w >= 5.2:
+        P.box(pt(-w * 0.24, 0.14, 0.0), (0.14, 0.12, h - 0.48), pal["trim"], yaw=yaw_deg)
+        P.box(pt(w * 0.24, 0.14, 0.0), (0.14, 0.12, h - 0.48), pal["trim"], yaw=yaw_deg)
+    P.box(pt(0.0, 0.14, 0.12), (w - 0.48, 0.12, 0.14), pal["trim"], yaw=yaw_deg)
+
+
+def _add_front_entry(P, cx, cy, pal):
+    """Recessed warm cedar door (~1.35x Gojo height = 7.0 studs), stoop, awning, and lantern facing +Y."""
+    # Concrete porch stoop extending outward (+Y)
+    P.box((cx, cy + 1.45, 0.18), (5.4, 2.9, 0.36), pal["stoop"])
+    # Cedar door mounted cleanly outside wall face, recessed inside thick white casing
+    P.box((cx, cy + 0.08, 3.85), (3.5, 0.16, 7.0), pal["door"])
+    P.box((cx - 0.45, cy + 0.16, 4.9), (1.1, 0.10, 1.5), pal["glass"])   # upper door pane
+    P.box((cx + 1.30, cy + 0.22, 3.45), (0.18, 0.18, 0.48), pal["metal"])  # handle
+    # Crisp outer door trim frame protruding out to cy + 0.38
+    P.box((cx - 1.92, cy + 0.19, 3.85), (0.34, 0.38, 7.3), pal["trim"])
+    P.box((cx + 1.92, cy + 0.19, 3.85), (0.34, 0.38, 7.3), pal["trim"])
+    P.box((cx, cy + 0.19, 7.45), (4.18, 0.38, 0.36), pal["trim"])
+    # Overhanging front porch awning (angled rooflet + trim fascia)
+    P.box((cx, cy + 1.35, 8.15), (5.4, 2.6, 0.28), pal["roof"], pitch=0.0, roll=-12.0)
+    P.box((cx, cy + 2.58, 7.86), (5.48, 0.22, 0.34), pal["trim"])
+    for sx in (-2.2, 2.2):
+        P.box((cx + sx, cy + 1.25, 7.65), (0.20, 2.2, 0.20), pal["metal"])
+    # Warm-tinted porch lantern beside the door
+    P.box((cx + 2.45, cy + 0.24, 5.65), (0.42, 0.38, 0.62), pal["metal"])
+    P.box((cx + 2.45, cy + 0.28, 5.62), (0.30, 0.30, 0.44), pal["lantern"])
+
+
+def _add_sloped_roof_x(P, cx, cy, z_eave, w, d, pitch_deg, pal, ridge_tiers=6):
+    """Pitched roof (ridge along Y, slopes across X) with overhanging eaves, fascia, ridge cap, and tile ribs."""
+    ang = math.radians(pitch_deg)
+    rise = (w / 2.0) * math.tan(ang)
+    over_x, over_y = 1.15, 1.10
+    P.wedge_x(cx, cy, z_eave, w, d, rise, pal["wall"])
+    slab_w = (w / 2.0 + over_x) / math.cos(ang)
+    slab_d = d + 2.0 * over_y
+    for side in (-1.0, 1.0):
+        x_mid = cx + side * ((w / 2.0 + over_x) * 0.5)
+        z_mid = z_eave + rise - abs(x_mid - cx) * math.tan(ang) + 0.22
+        P.box((x_mid, cy, z_mid), (slab_w, slab_d, 0.44), pal["roof"], pitch=side * pitch_deg)
+        ex = cx + side * (w / 2.0 + over_x - 0.1)
+        ez = z_eave - over_x * math.tan(ang) + 0.16
+        P.box((ex, cy, ez), (0.24, slab_d + 0.08, 0.48), pal["trim"])
+        for k in range(1, ridge_tiers):
+            u = k / ridge_tiers
+            tx = cx + side * ((w / 2.0 + over_x * 0.7) * u)
+            tz = z_eave + rise - abs(tx - cx) * math.tan(ang) + 0.46
+            P.box((tx, cy, tz), (0.36, slab_d - 0.1, 0.14), pal["roof"], pitch=side * pitch_deg)
+        rx = cx + side * ((w / 2.0 + over_x * 0.85) * 0.5)
+        rz = z_eave + rise - abs(rx - cx) * math.tan(ang) + 0.18
+        rlen = (w / 2.0 + over_x * 0.9) / math.cos(ang)
+        for fy in (cy - slab_d / 2.0 + 0.06, cy + slab_d / 2.0 - 0.06):
+            P.box((rx, fy, rz), (rlen, 0.24, 0.46), pal["trim"], pitch=side * pitch_deg)
+    P.box((cx, cy, z_eave + rise + 0.46), (0.72, slab_d + 0.12, 0.34), pal["roof"])
+
+
+def _add_sloped_roof_y(P, cx, cy, z_eave, w, d, pitch_deg, pal, ridge_tiers=6):
+    """Pitched roof (ridge along X, slopes across Y) with overhanging eaves, fascia, ridge cap, and tile ribs."""
+    ang = math.radians(pitch_deg)
+    rise = (d / 2.0) * math.tan(ang)
+    over_x, over_y = 1.10, 1.15
+    P.wedge_y(cx, cy, z_eave, w, d, rise, pal["wall"])
+    slab_d = (d / 2.0 + over_y) / math.cos(ang)
+    slab_w = w + 2.0 * over_x
+    for side in (-1.0, 1.0):
+        y_mid = cy + side * ((d / 2.0 + over_y) * 0.5)
+        z_mid = z_eave + rise - abs(y_mid - cy) * math.tan(ang) + 0.22
+        P.box((cx, y_mid, z_mid), (slab_w, slab_d, 0.44), pal["roof"], roll=-side * pitch_deg)
+        ey = cy + side * (d / 2.0 + over_y - 0.1)
+        ez = z_eave - over_y * math.tan(ang) + 0.16
+        P.box((cx, ey, ez), (slab_w + 0.08, 0.24, 0.48), pal["trim"])
+        for k in range(1, ridge_tiers):
+            u = k / ridge_tiers
+            ty = cy + side * ((d / 2.0 + over_y * 0.7) * u)
+            tz = z_eave + rise - abs(ty - cy) * math.tan(ang) + 0.46
+            P.box((cx, ty, tz), (slab_w - 0.1, 0.36, 0.14), pal["roof"], roll=-side * pitch_deg)
+        ry = cy + side * ((d / 2.0 + over_y * 0.85) * 0.5)
+        rz = z_eave + rise - abs(ry - cy) * math.tan(ang) + 0.18
+        rlen = (d / 2.0 + over_y * 0.9) / math.cos(ang)
+        for fx in (cx - slab_w / 2.0 + 0.06, cx + slab_w / 2.0 - 0.06):
+            P.box((fx, ry, rz), (0.24, rlen, 0.46), pal["trim"], roll=-side * pitch_deg)
+    P.box((cx, cy, z_eave + rise + 0.46), (slab_w + 0.12, 0.72, 0.34), pal["roof"])
+
+
+def _build_main_anime_house(pal):
+    """Main hero anime suburban house at y0=-26 (preserves exact driveway x=-8.5..8.5 & walk x=16)."""
+    P = _Proto("anime_main_house")
+    y0 = -26.0
+    gw, gd, gh = 21.0, 26.0, 11.2
+    # 1. Garage block (x=-10.5..10.5, y=-52..-26)
+    P.box((0.0, y0 - gd / 2.0, gh / 2.0), (gw, gd, gh), pal["wall"])
+    P.box((-10.55, y0 - gd / 2.0, 0.20), (0.28, gd + 0.25, 0.40), pal["plinth"])
+    P.box((0.0, y0 - gd - 0.05, 0.20), (gw + 0.35, 0.28, 0.40), pal["plinth"])
+    P.box((-9.6, y0 + 0.02, 0.20), (1.9, 0.28, 0.40), pal["plinth"])
+    P.box((9.6, y0 + 0.02, 0.20), (1.9, 0.28, 0.40), pal["plinth"])
+    _add_sloped_roof_x(P, 0.0, y0 - gd / 2.0, gh, gw, gd, 31.0, pal, ridge_tiers=6)
+    # Recessed sectional garage door cleanly in front of wall face (y0 + 0.08..0.28)
+    P.box((0.0, y0 + 0.04, 4.50), (16.4, 0.14, 8.9), pal["trim"])
+    P.box((-8.4, y0 + 0.18, 4.55), (0.48, 0.38, 9.1), pal["trim"])
+    P.box((8.4, y0 + 0.18, 4.55), (0.48, 0.38, 9.1), pal["trim"])
+    P.box((0.0, y0 + 0.18, 9.05), (17.28, 0.38, 0.48), pal["trim"])
+    for k in range(4):
+        P.box((0.0, y0 + 0.10, 1.05 + k * 2.05), (16.0, 0.16, 1.82), pal["wall"])
+        P.box((0.0, y0 + 0.18, 1.98 + k * 2.05), (16.0, 0.08, 0.10), pal["metal"])
+    for k in range(4):
+        P.box((-5.7 + k * 3.8, y0 + 0.12, 7.15), (3.0, 0.14, 0.95), pal["glass"])
+        P.box((-5.7 + k * 3.8, y0 + 0.18, 7.15), (0.12, 0.10, 0.95), pal["trim"])
+
+    # 2. Living wing (x=10.5..40.5, y=-51..-29)
+    ww, wd, wh = 30.0, 22.0, 10.6
+    wy = y0 - 3.0
+    wcx, wcy = gw / 2.0 + ww / 2.0, wy - wd / 2.0
+    P.box((wcx, wcy, wh / 2.0), (ww, wd, wh), pal["wall"])
+    P.box((wcx, wy + 0.06, 0.20), (ww + 0.35, 0.30, 0.40), pal["plinth"])
+    P.box((gw / 2.0 + ww + 0.06, wcy, 0.20), (0.30, wd + 0.35, 0.40), pal["plinth"])
+    _add_sloped_roof_y(P, wcx, wcy, wh, ww, wd, 27.0, pal, ridge_tiers=5)
+    # 2nd-story gable wing over living room
+    ux, uy, uw, ud, uh = 28.0, wcy - 0.5, 19.0, 16.0, 6.2
+    P.box((ux, uy, wh + uh / 2.0 - 0.4), (uw, ud, uh), pal["wall"])
+    _add_sloped_roof_x(P, ux, uy, wh + uh - 0.4, uw, ud, 28.0, pal, ridge_tiers=4)
+    _add_recessed_window(P, 24.5, uy + ud / 2.0, wh + 2.7, 4.4, 3.6, 0.0, pal)
+    _add_recessed_window(P, 32.0, uy + ud / 2.0, wh + 2.7, 4.4, 3.6, 0.0, pal)
+
+    # Front door (x=16.0, y=wy) + first-floor recessed multi-pane windows + side windows
+    _add_front_entry(P, 16.0, wy, pal)
+    for wx in (24.5, 34.0):
+        _add_recessed_window(P, wx, wy, 5.45, 5.8, 4.4, 0.0, pal)
+    for sy in (wcy + 4.5, wcy - 4.5):
+        _add_recessed_window(P, gw / 2.0 + ww, sy, 5.45, 4.8, 4.2, -90.0, pal)
+    # Vertical rain downspout on front-right corner of living wing
+    P.cyl((40.48, wy + 0.16, 10.35), (40.48, wy + 0.16, 0.35), 0.16, 0.16, pal["metal"], sides=8, smooth=True)
+    P.cyl((40.48, wy + 0.16, 0.35), (40.75, wy + 0.45, 0.12), 0.16, 0.15, pal["metal"], sides=8, smooth=True)
+    for bz in (3.2, 7.6):
+        P.box((40.48, wy + 0.08, bz), (0.42, 0.24, 0.18), pal["metal"])
+
+    meshes = P.build_meshes()
+    _place_proto(meshes, (0.0, 0.0, 0.0), yaw=0.0, scale=1.0, shadows=True, name="main_anime_house")
+
+
+def _anime_neighbor_house_proto(idx, pal, style="two_story"):
+    """Reusable instanced anime neighbor house facing +Y at local origin (front at y=+d/2)."""
+    P = _Proto(f"anime_house_{style}_{idx}")
+    if style == "two_story":
+        w, d, h1, h2 = 22.0, 17.0, 9.8, 6.4
+        P.box((0.0, 0.0, 0.20), (w + 0.36, d + 0.36, 0.40), pal["plinth"])
+        P.box((0.0, 0.0, h1 / 2.0), (w, d, h1), pal["wall"])
+        P.box((-1.5, -0.5, h1 + h2 / 2.0 - 0.2), (w - 4.5, d - 2.0, h2), pal["wall"])
+        _add_sloped_roof_y(P, 0.0, 0.0, h1 - 0.1, w, d, 25.0, pal, ridge_tiers=4)
+        _add_sloped_roof_x(P, -1.5, -0.5, h1 + h2 - 0.2, w - 4.5, d - 2.0, 29.0, pal, ridge_tiers=5)
+        _add_front_entry(P, -5.2, d / 2.0, pal)
+        _add_recessed_window(P, 3.8, d / 2.0, 5.2, 5.6, 4.2, 0.0, pal)
+        _add_recessed_window(P, -4.8, (d - 2.0) / 2.0 - 0.5, h1 + 2.8, 4.4, 3.6, 0.0, pal)
+        _add_recessed_window(P, 2.2, (d - 2.0) / 2.0 - 0.5, h1 + 2.8, 4.4, 3.6, 0.0, pal)
+        for sx in (-w / 2.0, w / 2.0):
+            _add_recessed_window(P, sx, 0.0, 5.2, 4.4, 3.8, 90.0 if sx < 0 else -90.0, pal)
+        P.cyl((w / 2.0 - 0.05, d / 2.0 + 0.16, h1 - 0.1), (w / 2.0 - 0.05, d / 2.0 + 0.16, 0.35),
+              0.15, 0.15, pal["metal"], sides=8, smooth=True)
+    else:
+        w, d, h = 25.0, 17.5, 10.2
+        P.box((0.0, 0.0, 0.20), (w + 0.36, d + 0.36, 0.40), pal["plinth"])
+        P.box((0.0, 0.0, h / 2.0), (w, d, h), pal["wall"])
+        _add_sloped_roof_y(P, 0.0, 0.0, h, w, d, 27.0, pal, ridge_tiers=6)
+        _add_front_entry(P, 0.0, d / 2.0, pal)
+        _add_recessed_window(P, -7.2, d / 2.0, 5.3, 5.4, 4.2, 0.0, pal)
+        _add_recessed_window(P, 7.2, d / 2.0, 5.3, 5.4, 4.2, 0.0, pal)
+        for sx in (-w / 2.0, w / 2.0):
+            _add_recessed_window(P, sx, 0.0, 5.3, 4.4, 3.8, 90.0 if sx < 0 else -90.0, pal)
+        P.cyl((w / 2.0 - 0.05, d / 2.0 + 0.16, h - 0.1), (w / 2.0 - 0.05, d / 2.0 + 0.16, 0.35),
+              0.15, 0.15, pal["metal"], sides=8, smooth=True)
+    return P.build_meshes()
+
+
+def _anime_tree_proto(variant="green_a"):
+    """Curved matte brown trunk + forked limbs + asymmetric organic two-tone sunlit anime canopy."""
+    P = _Proto(f"anime_tree_{variant}")
+    trunk_m = mat("anime_trunk", "#6b4c39", rough=0.88, spec=0.18)
+    if variant == "sakura":
+        top_m = mat("sakura_top", "#ffc9d8", rough=0.84, spec=0.16)
+        bot_m = mat("sakura_bot", "#e685a3", rough=0.88, spec=0.14)
+        lean_x, lean_y = 0.25, -0.10
+    elif variant == "green_b":
+        top_m = mat("anime_leaf_top_b", "#7fd053", rough=0.84, spec=0.16)
+        bot_m = mat("anime_leaf_bot_b", "#398243", rough=0.88, spec=0.14)
+        lean_x, lean_y = -0.22, 0.14
+    else:
+        top_m = mat("anime_leaf_top", "#76c84d", rough=0.84, spec=0.16)
+        bot_m = mat("anime_leaf_bot", "#377e40", rough=0.88, spec=0.14)
+        lean_x, lean_y = 0.18, 0.08
+
+    # Curved multi-segment trunk + 3 upper fork limbs
+    P.cyl((0.0, 0.0, 0.0), (lean_x * 0.4, lean_y * 0.4, 1.9), 0.50, 0.40, trunk_m, sides=8, smooth=True)
+    P.cyl((lean_x * 0.4, lean_y * 0.4, 1.85), (lean_x, lean_y, 3.85), 0.40, 0.28, trunk_m, sides=8, smooth=True)
+    forks = [
+        ((lean_x, lean_y, 3.55), (lean_x + 1.25, lean_y + 0.55, 5.55), 0.25, 0.13),
+        ((lean_x, lean_y, 3.60), (lean_x - 1.15, lean_y + 0.65, 5.45), 0.24, 0.13),
+        ((lean_x, lean_y, 3.70), (lean_x * 0.5, lean_y - 1.15, 5.75), 0.23, 0.12),
+    ]
+    for p0, p1, r0, r1 in forks:
+        P.cyl(p0, p1, r0, r1, trunk_m, sides=7, smooth=True)
+
+    # Rich organic irregular foliage cloud clusters (21 varied lobes -> painterly silhouette!)
+    bot_lobes = [
+        ((0.1, 0.0, 5.10), (2.15, 2.05, 1.25)),
+        ((-1.85, 0.70, 4.95), (1.45, 1.38, 1.05)),
+        ((1.90, 0.55, 5.05), (1.50, 1.42, 1.10)),
+        ((0.20, -1.75, 5.05), (1.50, 1.40, 1.08)),
+        ((-1.35, -1.25, 5.20), (1.35, 1.30, 1.02)),
+        ((1.40, -1.15, 5.25), (1.38, 1.32, 1.02)),
+        ((-0.10, 1.75, 5.15), (1.45, 1.35, 1.05)),
+        ((-2.25, -0.35, 5.40), (1.15, 1.12, 0.92)),
+        ((2.20, -0.30, 5.45), (1.18, 1.10, 0.94)),
+    ]
+    top_lobes = [
+        ((0.05, 0.05, 6.75), (2.05, 1.98, 1.32)),
+        ((-1.65, 0.50, 6.05), (1.45, 1.38, 1.08)),
+        ((1.72, 0.42, 6.15), (1.48, 1.40, 1.10)),
+        ((0.20, -1.48, 6.15), (1.45, 1.38, 1.08)),
+        ((-0.30, 1.45, 6.20), (1.42, 1.36, 1.05)),
+        ((-1.05, -0.95, 6.95), (1.28, 1.24, 0.98)),
+        ((1.10, -0.80, 7.05), (1.30, 1.22, 1.00)),
+        ((0.75, 0.85, 7.45), (1.25, 1.22, 0.96)),
+        ((-0.75, 0.65, 7.55), (1.22, 1.18, 0.95)),
+        ((0.15, -0.25, 8.05), (1.18, 1.15, 0.92)),
+        ((-0.60, -0.25, 8.15), (0.95, 0.92, 0.80)),
+        ((0.68, 0.25, 8.05), (0.95, 0.92, 0.80)),
+    ]
+    for i, (c, r) in enumerate(bot_lobes):
+        P.lobe(c, r, bot_m, seed=i + (20 if variant == "sakura" else 0), amp=0.20, subdiv=2)
+    for i, (c, r) in enumerate(top_lobes):
+        P.lobe(c, r, top_m, seed=i + 40 + (20 if variant == "sakura" else 0), amp=0.20, subdiv=2)
+    return P.build_meshes()
+
+
+def _anime_bush_proto():
+    """Clustered two-tone anime shrub/hedge unit (~2.4 wide x 1.5 tall)."""
+    P = _Proto("anime_bush")
+    top_m = mat("anime_bush_top", "#76c84d", rough=0.85, spec=0.15)
+    bot_m = mat("anime_bush_bot", "#377e40", rough=0.88, spec=0.13)
+    for i, (c, r) in enumerate([
+        ((0.0, 0.0, 0.55), (1.15, 0.95, 0.68)),
+        ((-0.85, 0.12, 0.48), (0.85, 0.78, 0.56)),
+        ((0.88, -0.10, 0.48), (0.85, 0.78, 0.56)),
+    ]):
+        P.lobe(c, r, bot_m, seed=i + 100, amp=0.16, subdiv=2)
+    for i, (c, r) in enumerate([
+        ((0.0, 0.05, 0.92), (0.98, 0.84, 0.58)),
+        ((-0.68, -0.05, 0.80), (0.72, 0.66, 0.48)),
+        ((0.70, 0.08, 0.82), (0.72, 0.66, 0.48)),
+    ]):
+        P.lobe(c, r, top_m, seed=i + 120, amp=0.16, subdiv=2)
+    return P.build_meshes()
+
+
+def _anime_lamp_proto():
+    """Proportional 11.5-stud suburban Japanese streetlamp."""
+    P = _Proto("anime_lamp")
+    post = mat("lamp_post", "#2d3542", rough=0.45, spec=0.55)
+    head = emit_mat("lamp_head", "#fff3cf", strength=1.6)
+    shade = mat("lamp_shade", "#e5eaef", rough=0.35, spec=0.5)
+    P.cyl((0.0, 0.0, 0.0), (0.0, 0.0, 0.75), 0.30, 0.22, post, sides=10, smooth=True)
+    P.cyl((0.0, 0.0, 0.75), (0.0, 0.0, 10.6), 0.15, 0.11, post, sides=10, smooth=True)
+    P.cyl((0.0, 0.0, 10.55), (0.0, 1.55, 11.15), 0.11, 0.09, post, sides=8, smooth=True)
+    P.box((0.0, 1.75, 11.20), (0.78, 1.25, 0.22), shade)
+    P.box((0.0, 1.78, 11.06), (0.58, 0.95, 0.12), head)
+    return P.build_meshes()
+
+
+def _anime_pole_proto(height=16.5):
+    """Slender Japanese/suburban concrete utility pole with crossarms & insulators."""
+    P = _Proto(f"anime_pole_{int(height)}")
+    conc = mat("pole_conc", "#b8bcc2", rough=0.82, spec=0.22)
+    steel = mat("pole_steel", "#39404a", rough=0.48, spec=0.5)
+    ins = mat("pole_ins", "#e8edf2", rough=0.3, spec=0.6)
+    P.cyl((0.0, 0.0, 0.0), (0.0, 0.0, height), 0.28, 0.16, conc, sides=10, smooth=True)
+    P.cyl((0.0, 0.0, height - 4.8), (0.0, 0.0, height - 3.3), 0.38, 0.38, steel, sides=10, smooth=True)
+    for zarm in (height - 2.6, height - 1.0):
+        P.box((0.0, 0.0, zarm), (0.18, 3.1, 0.20), steel)
+        for dy in (-1.35, 0.0, 1.35):
+            P.cyl((0.0, dy, zarm + 0.10), (0.0, dy, zarm + 0.32), 0.08, 0.07, ins, sides=6, smooth=True)
+    return P.build_meshes()
+
+
+def _anime_fence_proto(span=4.4):
+    """Low knee-to-hip white wood yard fence span (`span` wide x 1.85 tall) with end posts on both ends."""
+    P = _Proto(f"anime_fence_{span:.1f}")
+    wood = mat("anime_fence_wood", "#f3f1eb", rough=0.72, spec=0.25)
+    hw = span / 2.0
+    for px in (-hw, hw):
+        P.box((px, 0.0, 1.00), (0.24, 0.24, 2.00), wood)
+        P.box((px, 0.0, 2.04), (0.30, 0.30, 0.10), wood)
+    P.box((0.0, 0.0, 1.48), (span, 0.12, 0.16), wood)
+    P.box((0.0, 0.0, 0.56), (span, 0.12, 0.16), wood)
+    n_slats = max(3, int(round(span / 0.55)) - 1)
+    for k in range(1, n_slats + 1):
+        px = -hw + span * (k / (n_slats + 1))
+        P.box((px, 0.05, 0.96), (0.28, 0.08, 1.68), wood)
+    return P.build_meshes()
+
+
 def _driveway_set(rng):
-    """Suburban driveway. Actors around the origin on the driveway, facing +y (camera side). The house is behind
-    them (-y), the street in front (+y)."""
+    """Sunlit anime suburban street. Preserves exact driveway (x -8.5..8.5, y -26..21.5) and sidewalk heights."""
     Bm = Batch("ground")
     lawn = grass_mat("lawn")
-    concrete = concrete_mat("concrete", "#bdb6c0")
+    concrete = concrete_mat("concrete", "#c6c1ca")
     asphalt = asphalt_mat("asphalt")
-    sidewalk = concrete_mat("sidewalk", "#d0cdd4")
-    mulch = _noise_mat("mulch", "#6a3626", "#7d4430", scale=90.0, rough=0.95, bump=0.4)
-    yellow = mat("yline", "#f2c230", 0.6)
-    white = mat("white", "#f4f4f2", 0.55)
+    sidewalk = concrete_mat("sidewalk", "#d5d2d8")
+    curb_m = mat("curb_conc", "#ccc8d0", rough=0.84, spec=0.25)
+    mulch = _noise_mat("mulch", "#663928", "#794531", scale=90.0, rough=0.95, bump=0.4)
+    yellow = mat("yline", "#f2c434", 0.55)
+    white = mat("white", "#f4f5f6", 0.52)
+
     plane("lawn", -900, -900, 900, 900, 0.0, lawn)
-    # driveway: from the garage (y=-26) to the road (y=26), x -8..8
+    # Driveway + front entry walk (exact footprint preserved)
     Bm.box((0.0, 0.0, 0.04), (17.0, 54.0, 0.08), concrete)
-    # walk to the front door
-    Bm.box((16.0, -18.0, 0.04), (3.0, 12.0, 0.08), concrete)
-    # sidewalk, curb, road (double yellow), far sidewalk
-    Bm.box((0.0, 24.0, 0.06), (900.0, 5.0, 0.12), sidewalk)
+    Bm.box((16.0, -18.0, 0.04), (3.0, 22.0, 0.08), concrete)
+    Bm.box((16.0, 4.0, 0.04), (3.0, 35.0, 0.08), concrete)
+
+    # Sidewalks & beveled concrete curb edges
+    Bm.box((0.0, 23.9, 0.06), (900.0, 4.8, 0.12), sidewalk)
+    Bm.box((0.0, 26.42, 0.055), (900.0, 0.28, 0.11), curb_m)
+    Bm.box((0.0, 26.62, 0.042), (900.0, 0.24, 0.084), curb_m)
+
+    Bm.box((0.0, 50.1, 0.06), (900.0, 4.8, 0.12), sidewalk)
+    Bm.box((0.0, 47.58, 0.055), (900.0, 0.28, 0.11), curb_m)
+    Bm.box((0.0, 47.38, 0.042), (900.0, 0.24, 0.084), curb_m)
+
+    # Asphalt road + clean white road-edge stripes + double yellow center stripes
     Bm.box((0.0, 37.0, 0.03), (900.0, 21.0, 0.06), asphalt)
-    Bm.box((0.0, 36.75, 0.07), (900.0, 0.25, 0.02), yellow)
-    Bm.box((0.0, 37.25, 0.07), (900.0, 0.25, 0.02), yellow)
-    Bm.box((0.0, 26.75, 0.07), (900.0, 0.3, 0.02), white)
-    Bm.box((0.0, 47.25, 0.07), (900.0, 0.3, 0.02), white)
-    Bm.box((0.0, 50.0, 0.06), (900.0, 5.0, 0.12), sidewalk)
-    # mulch beds along the house front
+    Bm.box((0.0, 36.75, 0.07), (900.0, 0.24, 0.02), yellow)
+    Bm.box((0.0, 37.25, 0.07), (900.0, 0.24, 0.02), yellow)
+    Bm.box((0.0, 27.10, 0.07), (900.0, 0.28, 0.02), white)
+    Bm.box((0.0, 46.90, 0.07), (900.0, 0.28, 0.02), white)
+
+    # Foundation mulch beds
     Bm.box((25.5, -27.5, 0.05), (30.0, 3.0, 0.1), mulch)
     Bm.box((-14.0, -30.0, 0.05), (6.0, 8.0, 0.1), mulch)
     Bm.build()
-    # ---- the house: a garage block with a front-facing brick gable (groceries f91) + a living wing on screen-left
-    brick = _brick_mat()
-    trim = mat("trim", "#f2f0ec", 0.6)
-    roofm = _noise_mat("roof", "#4f4a52", "#5d5860", scale=120.0, rough=0.9, bump=0.3)
-    door = mat("door", "#7a3a2a", 0.6)
-    glass = mat("glass", "#9cc8e8", 0.12, emit=0.15, spec=0.8)
-    y0 = -26.0
-    H = Batch("house")
-    gw, gd, gh, pitch = 21.0, 26.0, 11.0, math.radians(32)
-    H.box((0.0, y0 - gd / 2, gh / 2), (gw, gd, gh), brick)
-    ww, wd, wh = 30.0, 22.0, 10.0                     # wing: x 10.5 .. 40.5, set back 3 studs
-    H.box((gw / 2 + ww / 2, y0 - 3 - wd / 2, wh / 2), (ww, wd, wh), brick)
-    H.build()
-    # garage gable (front + back) and its roof (ridge along y)
-    rise = gw / 2 * math.tan(pitch)
-    for yy in (y0 + 0.01, y0 - gd - 0.01):
-        me = bpy.data.meshes.new("gable")
-        me.from_pydata([(gw / 2, yy, gh), (-gw / 2, yy, gh), (0.0, yy, gh + rise)], [], [(0, 1, 2)])
-        me.materials.append(brick)
-        _link(bpy.data.objects.new("gable", me))
-    slab = gw / 2 / math.cos(pitch) + 1.0
-    for side in (-1, 1):
-        r = box("roof", (side * (gw / 4 + 0.25), y0 - gd / 2, gh + rise / 2 + 0.45), (slab, gd + 1.6, 0.6), roofm, bevel=0)
-        r.rotation_euler[1] = side * pitch
-    # wing roof (ridge along x, slopes front/back)
-    wrise = wd / 2 * math.tan(math.radians(26))
-    wslab = wd / 2 / math.cos(math.radians(26)) + 1.0
-    for side in (-1, 1):
-        r = box("roof", (gw / 2 + ww / 2 + 0.5, y0 - 3 - wd / 2 + side * (wd / 4 + 0.2), wh + wrise / 2 + 0.4),
-                (ww + 1.0, wslab, 0.6), roofm, bevel=0)
-        r.rotation_euler[0] = -side * math.radians(26)
-    for xx in (gw / 2 + ww + 0.01,):
-        me = bpy.data.meshes.new("gable")
-        me.from_pydata([(xx, y0 - 3, wh), (xx, y0 - 3 - wd, wh), (xx, y0 - 3 - wd / 2, wh + wrise)], [], [(0, 1, 2)])
-        me.materials.append(brick)
-        _link(bpy.data.objects.new("gable", me))
-    # garage door: white panels in a trim frame, a row of small windows, white fascia along the gable
-    G = Batch("garage")
-    G.box((0.0, y0 + 0.15, 4.45), (17.2, 0.3, 8.9), trim)
-    gdoor = mat("garage_door", "#ececea", 0.45)
-    for k in range(4):
-        G.box((0.0, y0 + 0.35, 0.95 + k * 2.05), (16.0, 0.25, 1.85), gdoor)
-    for k in range(4):
-        G.box((-5.7 + k * 3.8, y0 + 0.5, 7.0), (3.0, 0.12, 0.85), glass)
-    G.box((0.0, y0 + 0.2, gh + 0.2), (gw + 0.4, 0.4, 0.4), trim)
-    # wing: front door, two windows with sills
-    wy = y0 - 3 + 0.01
-    G.box((16.0, wy + 0.2, 3.6), (4.2, 0.3, 7.4), trim)
-    G.box((16.0, wy + 0.35, 3.4), (3.4, 0.3, 6.8), door)
-    for wx in (24.0, 34.0):
-        G.box((wx, wy + 0.2, 5.6), (6.4, 0.3, 4.8), trim)
-        G.box((wx, wy + 0.4, 5.6), (5.6, 0.25, 4.0), glass)
-        G.box((wx, wy + 0.55, 5.6), (0.3, 0.12, 4.0), trim)
-        G.box((wx, wy + 0.3, 3.0), (7.0, 0.8, 0.4), trim)
-    G.build()
-    # ---- models: bushes on the mulch, houses next door / across the street / far rows, lamps
-    P = _models()
-    BUSH, BUSH2, LAMP = "1353190583", "5003870763", "15077974482"
-    HOUSES = ["8881398029", "9870718323", "8990504731"]
-    for bx in (20, 29, 38):
-        P.place(BUSH if bx % 2 else BUSH2, (bx, -27.5, 0.1), yaw=bx * 17, scale=0.42)
-    P.place(BUSH2, (-14.0, -29.0, 0.1), yaw=40, scale=0.5)
 
-    def house_row(y, yaw, xs, scale=1.0, cheap=False):
+    # ---- Anime houses (main house + instanced cohesive neighboring houses)
+    pals = _anime_house_materials()
+    _build_main_anime_house(pals[0])
+
+    neighbor_protos = [
+        _anime_neighbor_house_proto(1, pals[1], "two_story"),
+        _anime_neighbor_house_proto(2, pals[2], "ranch"),
+        _anime_neighbor_house_proto(3, pals[3], "two_story"),
+        _anime_neighbor_house_proto(0, pals[0], "ranch"),
+    ]
+
+    def house_row(y, yaw, xs, scale=1.0, cheap=False, seed_off=0):
         for i, x in enumerate(xs):
-            mid = HOUSES[(i + int(abs(y))) % len(HOUSES)]
-            r = P.place(mid, (x, y, 0), yaw=yaw, scale=scale)
-            if cheap:
-                for o in [r] + list(r.children_recursive):
-                    try:
-                        o.visible_shadow = False
-                    except Exception:
-                        pass
+            proto = neighbor_protos[(i + seed_off) % len(neighbor_protos)]
+            _place_proto(proto, (x, y, 0.0), yaw=yaw, scale=scale, shadows=not cheap, name="anime_neighbor")
 
-    house_row(-46.0, 0, (-75.0, 70.0, -130.0, 125.0))                       # next door (beside our house)
-    house_row(78.0, 180, (-60.0, -10.0, 40.0, 90.0, -110.0, 140.0))          # across the street
-    house_row(-120.0, 0, (-160.0, -100.0, -40.0, 20.0, 80.0, 140.0, 200.0), 1.1, cheap=True)
-    house_row(170.0, 180, (-170.0, -100.0, -30.0, 40.0, 110.0, 180.0), 1.1, cheap=True)
+    house_row(-46.0, 0.0, (-75.0, 70.0, -130.0, 125.0), seed_off=0)
+    house_row(78.0, 180.0, (-60.0, -10.0, 40.0, 90.0, -110.0, 140.0), seed_off=1)
+    house_row(-120.0, 0.0, (-160.0, -100.0, -40.0, 20.0, 80.0, 140.0, 200.0), scale=1.05, cheap=True, seed_off=2)
+    house_row(170.0, 180.0, (-170.0, -100.0, -30.0, 40.0, 110.0, 180.0), scale=1.05, cheap=True, seed_off=3)
+
+    # ---- Stylized anime street props: yard fence (cleanly clear of driveway x=-8.5..8.5 & walk x=14.3..17.7!)
+    fence_meshes = _anime_fence_proto(4.4)
+    fence_short = _anime_fence_proto(4.8)
+    for fx in (-37.4, -33.0, -28.6, -24.2, -19.8, -15.4, -11.0):
+        _place_proto(fence_meshes, (fx, 20.9, 0.0), yaw=0.0, scale=1.0, shadows=True, name="yard_fence")
+    _place_proto(fence_short, (11.5, 20.9, 0.0), yaw=0.0, scale=1.0, shadows=True, name="yard_fence_mid")
+    for fx in (20.4, 24.8, 29.2, 33.6, 38.0, 42.4):
+        _place_proto(fence_meshes, (fx, 20.9, 0.0), yaw=0.0, scale=1.0, shadows=True, name="yard_fence")
+
+    # Waist-high mailbox near driveway corner (Gojo body ~5.2 -> mailbox top ~3.05)
+    Mb = Batch("mailbox")
+    mb_post = mat("mb_post", "#3a3532", rough=0.75)
+    mb_box = mat("mb_box", "#364f6b", rough=0.45, spec=0.45)
+    mb_flag = mat("mb_flag", "#d94e41", rough=0.5)
+    Mb.box((9.5, 20.1, 1.25), (0.28, 0.28, 2.50), mb_post)
+    Mb.box((9.5, 20.22, 2.75), (0.66, 1.22, 0.64), mb_box)
+    Mb.box((9.86, 20.10, 2.95), (0.08, 0.14, 0.42), mb_flag)
+    Mb.build()
+
+    lamp_meshes = _anime_lamp_proto()
     for lx in (-40.0, 30.0, 95.0, -105.0):
-        P.place(LAMP, (lx, 22.0, 0.12), yaw=180, scale=0.9)
+        _place_proto(lamp_meshes, (lx, 22.0, 0.12), yaw=0.0, scale=1.0, shadows=True, name="anime_lamp")
     for lx in (-70.0, 0.0, 65.0):
-        P.place(LAMP, (lx, 52.0, 0.12), yaw=0, scale=0.9)
-    # ---- pines: yard edges, behind the houses, far rings (all hazed with distance)
-    T = Batch("pines")
-    leaf, trunk = mat("pine", "#2f6b48", 0.85), mat("pine_trunk", "#5a3a28", 0.9)
-    for (x, y, s) in ((-40.0, -12.0, 1.6), (38.0, -8.0, 1.5), (-52.0, 14.0, 1.3), (46.0, 12.0, 1.4),
-                      (-8.0, 64.0, 1.5), (34.0, 62.0, 1.3), (-48.0, 63.0, 1.6), (-20.0, -66.0, 2.2),
-                      (24.0, -70.0, 2.4), (60.0, -64.0, 2.0), (-60.0, -70.0, 2.3)):
-        lowpoly_pine(T, x, y, s, leaf, trunk, rot=rng.uniform(0, 1))
-    for i in range(120):
-        a = rng.uniform(0, 2 * math.pi)
-        r = rng.uniform(110, 320)
-        lowpoly_pine(T, math.cos(a) * r, math.sin(a) * r, rng.uniform(2.0, 3.6), leaf, trunk, rot=rng.uniform(0, 1))
-    T.build()
+        _place_proto(lamp_meshes, (lx, 52.0, 0.12), yaw=180.0, scale=1.0, shadows=True, name="anime_lamp")
+
+    # Curb utility poles + rear-lot alley poles so wires span cleanly across rooftops & sky
+    pole_curb = _anime_pole_proto(15.5)
+    pole_rear = _anime_pole_proto(21.5)
+    poles_near = (-114.0, -76.0, -38.0, 2.0, 40.0, 78.0, 116.0)
+    poles_far = (-94.0, -44.0, 6.0, 56.0, 106.0)
+    poles_back = (-110.0, -68.0, -26.0, 16.0, 58.0, 100.0)
+    for px in poles_near:
+        _place_proto(pole_curb, (px, 26.15, 0.12), yaw=0.0, scale=1.0, shadows=True, name="utility_pole")
+    for px in poles_far:
+        _place_proto(pole_curb, (px, 47.85, 0.12), yaw=180.0, scale=1.0, shadows=True, name="utility_pole")
+    for px in poles_back:
+        _place_proto(pole_rear, (px, -58.0, 0.0), yaw=0.0, scale=1.0, shadows=True, name="utility_pole_back")
+
+    # Thin sagging overhead dark power lines along all 3 pole lines
+    W = _Proto("power_lines")
+    wire_m = mat("power_wire", "#22262e", rough=0.6, spec=0.3)
+
+    def string_wire_span(x0, y0, x1, y1, z_end, sag=1.15, nseg=8):
+        pts = []
+        for s in range(nseg + 1):
+            u = s / nseg
+            xx = x0 + (x1 - x0) * u
+            yy = y0 + (y1 - y0) * u
+            zz = z_end - 4.0 * sag * u * (1.0 - u)
+            pts.append((xx, yy, zz))
+        for p_a, p_b in zip(pts[:-1], pts[1:]):
+            W.cyl(p_a, p_b, 0.032, 0.032, wire_m, sides=5, smooth=True, cap=False)
+
+    for px_a, px_b in zip(poles_near[:-1], poles_near[1:]):
+        for dy, zz, sag in ((-1.35, 14.78, 1.05), (0.0, 14.78, 0.95), (1.35, 14.78, 1.05),
+                            (-1.35, 13.18, 1.25), (1.35, 13.18, 1.25)):
+            string_wire_span(px_a, 26.15 + dy, px_b, 26.15 + dy, zz, sag=sag)
+    for px_a, px_b in zip(poles_far[:-1], poles_far[1:]):
+        for dy, zz, sag in ((-1.35, 14.78, 1.05), (1.35, 14.78, 1.05)):
+            string_wire_span(px_a, 47.85 + dy, px_b, 47.85 + dy, zz, sag=sag)
+    for px_a, px_b in zip(poles_back[:-1], poles_back[1:]):
+        for dy, zz, sag in ((-1.35, 20.78, 1.25), (0.0, 20.78, 1.15), (1.35, 20.78, 1.25),
+                            (-1.35, 19.18, 1.45), (1.35, 19.18, 1.45)):
+            string_wire_span(px_a, -58.0 + dy, px_b, -58.0 + dy, zz, sag=sag)
+    _place_proto(W.build_meshes(), (0.0, 0.0, 0.0), shadows=False, name="power_lines")
+
+    # ---- Anime bushes / foundation hedges + clustered sunlit trees & sakura accents
+    bush_meshes = _anime_bush_proto()
+    for bx, by, sc, yaw in (
+        (20.0, -27.5, 1.05, 12.0), (24.0, -27.5, 0.92, 48.0), (29.0, -27.5, 1.08, -22.0),
+        (34.0, -27.5, 0.96, 65.0), (38.0, -27.5, 1.05, 5.0), (-14.0, -29.0, 1.15, 35.0),
+        (-13.8, -26.2, 0.95, -18.0), (-11.0, 19.3, 0.85, 22.0), (41.5, 19.3, 0.92, -30.0),
+    ):
+        _place_proto(bush_meshes, (bx, by, 0.05), yaw=yaw, scale=sc, shadows=True, name="anime_bush")
+
+    tree_green_a = _anime_tree_proto("green_a")
+    tree_green_b = _anime_tree_proto("green_b")
+    tree_sakura = _anime_tree_proto("sakura")
+
+    # Hero yard & neighborhood trees + 3 tasteful Sakura accents cleanly separated from green trees
+    for (x, y, s, kind) in (
+        (-28.0, -6.0, 1.10, "sakura"),
+        (46.0, -6.0, 1.14, "sakura"),
+        (-10.0, 58.0, 1.06, "sakura"),
+        (-46.0, -16.0, 1.32, "green_a"),
+        (38.0, -12.0, 1.24, "green_b"),
+        (-54.0, 13.0, 1.20, "green_b"),
+        (48.0, 13.0, 1.28, "green_a"),
+        (34.0, 62.0, 1.22, "green_a"),
+        (-48.0, 63.0, 1.32, "green_b"),
+        (-20.0, -68.0, 1.65, "green_a"),
+        (24.0, -70.0, 1.70, "green_b"),
+        (60.0, -64.0, 1.55, "green_a"),
+        (-60.0, -70.0, 1.65, "green_b"),
+    ):
+        proto = tree_sakura if kind == "sakura" else (tree_green_b if kind == "green_b" else tree_green_a)
+        _place_proto(proto, (x, y, 0.0), yaw=rng.uniform(0.0, 360.0), scale=s, shadows=True, name=f"anime_tree_{kind}")
+
+    for i in range(110):
+        a = rng.uniform(0.0, 2.0 * math.pi)
+        r = rng.uniform(112.0, 315.0)
+        proto = tree_green_a if (i % 2 == 0) else tree_green_b
+        _place_proto(proto, (math.cos(a) * r, math.sin(a) * r, 0.0),
+                     yaw=rng.uniform(0.0, 360.0), scale=rng.uniform(1.6, 2.7),
+                     shadows=False, name="anime_tree_far")
 
 
 SCHOOL_SETS = ("school_hall", "cafeteria", "bedroom", "park", "school_front")

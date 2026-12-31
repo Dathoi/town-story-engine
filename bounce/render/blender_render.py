@@ -599,6 +599,8 @@ for i, fr in enumerate(frames):
             h = 2 * D * math.tan(math.radians(c["fov"]) / 2)
             px = _interp(dof_table, h)
             N = auto_fstop(D, c["fov"], px)
+            if N > 0:
+                N = max(float(LOOK.get("dof_min", 0.02)), N)
             cam.data.dof.aperture_fstop = N if N > 0 else 64.0
             cam.data.dof.keyframe_insert("aperture_fstop", frame=f)
             dof_log.append((f, round(h, 1), round(px, 1), round(N, 2)))
