@@ -1,4 +1,4 @@
-﻿"""Vivid colour grade applied to rendered frames (post, no re-render needed).
+"""Vivid colour grade applied to rendered frames (post, no re-render needed).
 
     python bounce/tools/grade.py <src_dir> <dst_dir> [--preset vivid] [--jobs N]
 
@@ -23,6 +23,10 @@ PRESETS = {
                   sat=1.05, warm=0.04, shadow_cool=0.0, green_damp=0.3, green_warm=0.10),
     "vivid_v1": dict(clarity=0.45, clarity_sigma=0.022, contrast=0.42, black=0.025, gamma=1.0, vibrance=0.75,
                      sat=1.12, warm=0.05, shadow_cool=0.0, green_damp=0.3, green_warm=0.10),
+    "anime": dict(clarity=0.42, clarity_sigma=0.018, contrast=0.38, black=0.018, gamma=0.95, vibrance=0.65,
+                  sat=1.10, warm=0.02, shadow_cool=0.06, green_damp=0.22, green_warm=0.05),
+    "horror": dict(clarity=0.48, clarity_sigma=0.024, contrast=0.46, black=0.035, gamma=1.04, vibrance=0.20,
+                   sat=0.82, warm=-0.03, shadow_cool=0.12, green_damp=0.35, green_warm=0.0),
 }
 
 

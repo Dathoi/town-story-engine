@@ -1,4 +1,4 @@
-﻿# python audio_tools/mix.py [total_seconds]   run inside the clip folder   (reads audio/vo.wav, sfx.json, optional audio/music.(wav|mp3)) -> audio/final_audio.wav
+# python audio_tools/mix.py [total_seconds]   run inside the clip folder   (reads audio/vo.wav, sfx.json, optional audio/music.(wav|mp3)) -> audio/final_audio.wav
 # numpy only. Builds a quiet upbeat bed if no music file exists, places sound effects, ducks the bed under the voice,
 # then masters to the reference loudness (-14 LUFS, true peak -1 dB).
 import json, os, sys, wave, subprocess, glob
@@ -27,6 +27,11 @@ SFX = {
     'rise': lambda: np.sin(2 * np.pi * np.cumsum(300 + 900 * (t_(0.5) / 0.5) ** 2) / SR) * np.sin(np.pi * t_(0.5) / 0.5) * 0.6,   # floating up, growing
     'fall': lambda: np.sin(2 * np.pi * np.cumsum(1100 - 800 * (t_(0.5) / 0.5)) / SR) * np.sin(np.pi * t_(0.5) / 0.5) * 0.6,
     'tick': lambda: tone(2400, 0.04, 0.001, (1,)) * 0.5,
+    'impact_bass': lambda: (np.sin(2 * np.pi * np.cumsum(160 * np.exp(-t_(0.45) * 12) + 38) / SR) * 1.6 + smooth(noise(0.18), 10) * env(0.18, 0.001))[:len(t_(0.45))] if False else (np.sin(2 * np.pi * np.cumsum(160 * np.exp(-t_(0.45) * 12) + 38) / SR) * env(0.45, 0.002) * 1.5 + np.pad(smooth(noise(0.14), 8) * env(0.14, 0.001), (0, len(t_(0.45)) - len(t_(0.14)))) * 0.7),
+    'clash': lambda: (tone(980, 0.25, 0.001, (1, 1.4, 2.3, 3.1)) + smooth(noise(0.25), 4) * env(0.25, 0.001) * 0.8) * env(0.25, 0.001),
+    'slash': lambda: smooth(noise(0.22), 18) * np.sin(np.pi * t_(0.22) / 0.22) ** 1.5 * 4.0 + tone(680, 0.16, 0.002, (1, 0.4))[:len(t_(0.16))] if False else smooth(noise(0.22), 18) * np.sin(np.pi * t_(0.22) / 0.22) ** 1.5 * 4.2,
+    'boom': lambda: np.sin(2 * np.pi * np.cumsum(110 * np.exp(-t_(0.65) * 7) + 32) / SR) * env(0.65, 0.003) * 1.6,
+    'alarm': lambda: np.sin(2 * np.pi * np.cumsum(660 + 220 * np.sin(2 * np.pi * 6 * t_(0.6))) / SR) * env(0.6, 0.01) * 0.55,
 }
 def bed(d):  # 112 bpm, C major I-V-vi-IV, marimba plucks + soft bass + shaker. Deliberately simple and quiet.
     out = np.zeros(int(d * SR) + SR); beat = 60 / 112; chords = [[261.6, 329.6, 392.0], [196.0, 246.9, 293.7], [220.0, 261.6, 329.6], [174.6, 220.0, 261.6]]
@@ -41,7 +46,8 @@ def bed(d):  # 112 bpm, C major I-V-vi-IV, marimba plucks + soft bass + shaker. 
         for k in (0, 0.5): put(smooth(noise(0.05), 3) * env(0.05, 0.002), (b + k) * beat, 0.05)
         b += 1
     return out[:int(d * SR)]
-vo = load('audio/vo.wav'); n = int(float(sys.argv[1]) * SR) if len(sys.argv) > 1 else len(vo) + int(0.35 * SR); pad = lambda x: np.pad(x, (0, max(0, n - len(x))))[:n]; vo = pad(vo)
+vo = load('audio/vo.wav') if os.path.exists('audio/vo.wav') else np.zeros(int((float(sys.argv[1]) if len(sys.argv) > 1 else 15.0) * SR), dtype=np.float32)
+n = int(float(sys.argv[1]) * SR) if len(sys.argv) > 1 else len(vo) + int(0.35 * SR); pad = lambda x: np.pad(x, (0, max(0, n - len(x))))[:n]; vo = pad(vo)
 DEFAULT_MUSIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "music", "in_this_town_bg.mp3")
 mfile = next((f for f in sorted(glob.glob('audio/music.*'))), None)
 if not mfile and os.path.exists(DEFAULT_MUSIC):
@@ -64,7 +70,9 @@ def sample(name, t):
     if not v:
         return None
     return v[int(t * 1000 + 7) % len(v)]
-vr = rms(vo[np.abs(vo) > 0.01])
+vo_active = vo[np.abs(vo) > 0.01]
+has_vo = len(vo_active) > 100
+vr = rms(vo_active) if has_vo else -18.0
 K = 10 ** ((vr + 5) / 20) / 0.9           # a gain-1.0 effect peaks ~5 dB over the voice RMS (v2: was +11, too loud)
 sfx = np.zeros(n)
 for ev in (json.load(open('sfx.json')) if os.path.exists('sfx.json') else []):
@@ -96,9 +104,12 @@ for t0, t1, name, db in (json.load(open('amb.json')) if os.path.exists('amb.json
     f = min(int(0.15 * SR), len(seg) // 2)
     seg[:f] *= np.linspace(0, 1, f); seg[-f:] *= np.linspace(1, 0, f)
     amb[i0:i1] += seg
-# duck the music under the voice; level relative to the voice (MUSIC_DB under, default 22)
-e = smooth(np.abs(vo), int(0.12 * SR)); duck = 1 - 0.45 * np.clip(e / (e.max() * 0.25 + 1e-9), 0, 1)
-music *= 10 ** ((vr - float(os.environ.get("MUSIC_DB", 18)) - rms(music)) / 20); music *= duck
+# duck the music under the voice; when music-only (no VO), push music cleanly to -16 dBFS
+if has_vo:
+    e = smooth(np.abs(vo), int(0.12 * SR)); duck = 1 - 0.45 * np.clip(e / (e.max() * 0.25 + 1e-9), 0, 1)
+    music *= 10 ** ((vr - float(os.environ.get("MUSIC_DB", 18)) - rms(music)) / 20); music *= duck
+else:
+    music *= 10 ** ((-16.0 - rms(music)) / 20)
 mix = vo + music + sfx + amb; fade = int(0.05 * SR); mix[-fade:] *= np.linspace(1, 0, fade)
 save('audio/mix.wav', mix * 0.8)
 subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', 'audio/mix.wav', '-af', 'acompressor=threshold=-18dB:ratio=3:attack=5:release=80,loudnorm=I=-14:TP=-1:LRA=5', '-ar', '48000', '-ac', '2', 'audio/final_audio.wav'], check=True)

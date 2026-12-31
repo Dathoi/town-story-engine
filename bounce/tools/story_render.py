@@ -1,4 +1,4 @@
-﻿"""Render a segmented story clip end to end.
+"""Render a segmented story clip end to end.
 
     python bounce/tools/story_render.py <clip_dir> [--res 540x960] [--samples 12] [--quality preview|final]
                                         [--segs 0,3,5] [--only-post]
@@ -73,7 +73,11 @@ os.makedirs(fdir, exist_ok=True)
 for f in glob.glob(os.path.join(fdir, "*.png")):
     os.remove(f)
 import foley  # noqa: E402
-sfx, pairs, amb = [], [], []
+pp = os.path.join(clip, "plan.json")
+plan = json.load(open(pp, encoding="utf-8-sig")) if os.path.exists(pp) else {}
+grade_preset = plan.get("grade") or args.grade
+
+sfx, pairs, amb, post_fx = [], [], [], list(plan.get("post_fx") or [])
 prev_set = None
 for i, (name, t0, t1, set_name, fn) in enumerate(story.SEGMENTS):
     f0, f1 = story.frames_of(t0, t1)
@@ -92,9 +96,18 @@ for i, (name, t0, t1, set_name, fn) in enumerate(story.SEGMENTS):
     for e in bake.get("effects", []):
         if e["kind"] == "sfx":
             sfx.append([round(base + e["t"], 3), e["name"], e.get("gain", 1.0), e.get("dur")])
-if args.grade != "none":
+        elif e["kind"] in ("flash", "impact", "mood"):
+            ev = dict(e)
+            if "t" in ev:
+                ev["t"] = base + ev["t"]
+            if "t0" in ev:
+                ev["t0"] = base + ev["t0"]
+            if "t1" in ev:
+                ev["t1"] = base + ev["t1"]
+            post_fx.append(ev)
+if grade_preset != "none":
     import grade
-    grade.grade_files(pairs, args.grade)
+    grade.grade_files(pairs, grade_preset)
 else:
     for s, d in pairs:
         shutil.copyfile(s, d)
@@ -102,21 +115,25 @@ sfx.sort(key=lambda e: e[0])
 json.dump(sfx, open(os.path.join(clip, "sfx.json"), "w"))
 json.dump(amb, open(os.path.join(clip, "amb.json"), "w"))
 
-# ------------------------------------------------------------------ 3. word captions (one word at a time, lowercase)
+# ------------------------------------------------------------------ 3. word captions + viral highlights + post_fx
 tm = json.load(open(os.path.join(clip, "timings.json")))
 words, times = tm["words"], tm["times"]
 cp = os.path.join(clip, "captions.json")       # a dub (tools/dub.py): staging keeps the source words, captions
 if os.path.exists(cp):                         # show the spoken language
     c = json.load(open(cp, encoding="utf8"))
     words, times = c["words"], c["times"]
+hl = {w.lower().strip('".,!?;:¿¡') for w in (plan.get("highlight_words") or [])}
 caps = []
 for k, w in enumerate(words):
     t0 = times[k][0]
     t1 = times[k + 1][0] if k + 1 < len(words) else tm["duration"]
     text = w.strip('".,!?;:¿¡').lower()
     if text:
-        caps.append([t0, t1, text, "word"])
-data = dict(fps=FPS, captions=caps, effects=[])
+        is_hl = (text in hl) or any(ch.isdigit() for ch in text)
+        caps.append([t0, t1, text, "word_gold" if is_hl else "word"])
+for hb in (plan.get("hook_banners") or []):
+    caps.append([float(hb.get("t0", 0.0)), float(hb.get("t1", 1.8)), str(hb["text"]), hb.get("style", "hook_num")])
+data = dict(fps=FPS, captions=caps, effects=post_fx)
 post.captions(fdir, data)
 
 # ------------------------------------------------------------------ 4. audio + encode

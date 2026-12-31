@@ -1,4 +1,4 @@
-﻿"""Automatic staging: plan.json (beats: line, place, marks, actions, optional shots) -> animated segments.
+"""Automatic staging: plan.json (beats: line, place, marks, actions, optional shots) -> animated segments.
 
 A clip folder with plan.json gets this story.py (make_video.py writes it):
 
@@ -61,8 +61,13 @@ AUTO = [("medium", "chest", 20), ("wide", "chest", -35), ("close", "chest", 10),
         ("medium", "ground", -50), ("wide", "high", 120), ("close", "chest", -25)]
 
 
-def _words(text):
-    return [w for w in text.split() if w.strip()]
+def _words(text, strip_speaker=True):
+    t = (text or "").strip()
+    if strip_speaker:
+        m = re.match(r"^[A-Za-z0-9_]{1,20}\s*:\s*(.+)$", t)
+        if m:
+            t = m.group(1).strip()
+    return [w for w in t.split() if w.strip()]
 
 
 def _norm(w):
@@ -79,16 +84,28 @@ class Plan:
 
     def _time_beats(self):
         beats = self.p["beats"]
-        if self.tm:
+        has_words = any(_words(b.get("text", "")) for b in beats)
+        if self.tm and self.tm.get("words") and has_words:
             words, times = self.tm["words"], self.tm["times"]
             dur = self.tm["duration"]
-        else:                                    # no voice yet: 2.6 words per second placeholder timing
-            words = [w for b in beats for w in _words(b["text"])]
+        elif has_words:                          # no voice yet: 2.6 words per second placeholder timing
+            words = [w for b in beats for w in _words(b.get("text", ""))]
             times = [[i / 2.6, (i + 1) / 2.6] for i in range(len(words))]
             dur = len(words) / 2.6 + 0.5
+        else:
+            # Music-only fight / phonk beats timed by explicit t0/t1 or dur
+            cur = 0.0
+            for b in beats:
+                d = float(b.get("dur", 1.2))
+                b["_wt"] = []
+                b["_t0"] = float(b.get("t0", cur))
+                b["_t1"] = float(b.get("t1", b["_t0"] + d))
+                cur = b["_t1"]
+            self.duration = cur
+            return
         k = 0
         for b in beats:
-            bw = _words(b["text"])
+            bw = _words(b.get("text", ""))
             b["_wt"] = []
             for w in bw:
                 # tolerate small mismatches: search forward a few words for the same word
@@ -99,10 +116,12 @@ class Plan:
                     j = min(k, len(words) - 1)
                 b["_wt"].append(times[j][0])
                 k = j + 1
+        cur = 0.0
         for i, b in enumerate(beats):
-            t0 = 0.0 if i == 0 else b["_wt"][0]
-            t1 = beats[i + 1]["_wt"][0] if i + 1 < len(beats) else dur
+            t0 = 0.0 if i == 0 else (b["_wt"][0] if b["_wt"] else cur)
+            t1 = (beats[i + 1]["_wt"][0] if (i + 1 < len(beats) and beats[i + 1]["_wt"]) else (t0 + float(b.get("dur", 1.2)) if not b["_wt"] else dur))
             b["_t0"], b["_t1"] = t0, t1
+            cur = t1
         self.duration = dur
 
     def segments(self):

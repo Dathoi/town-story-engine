@@ -1,4 +1,4 @@
-﻿"""One command for a whole "In this world" Short (bounce engine). Run from the project folder.
+"""One command for a whole "In this world" Short (bounce engine). Run from the project folder.
 
     python make_video.py new <name> --script my_script.txt      start a video from YOUR script (or --text "...")
     python make_video.py new <name>                             empty folder; write script.txt yourself / with the skill
@@ -51,18 +51,35 @@ def cmd_new(a):
     d = clip_dir(a.name)
     os.makedirs(os.path.join(d, "audio"), exist_ok=True)
     text = a.text or (open(a.script, encoding="utf8").read() if a.script else "")
-    text = re.sub(r"\s+", " ", text).strip()
+    text = text.strip()
     if text:
         open(os.path.join(d, "script.txt"), "w", encoding="utf8").write(text)
     if not os.path.exists(os.path.join(d, "story.py")):
         open(os.path.join(d, "story.py"), "w").write(STUB)
     pp = os.path.join(d, "plan.json")
-    if text and not os.path.exists(pp):
-        # skeleton: one beat per sentence, to be staged (set, place, do) by the assistant
-        sents = re.findall(r"[^.!?]+[.!?\"]*", text)
-        beats = [dict(text=s.strip(), set="baseplate", place={}, do=[]) for s in sents if s.strip()]
-        json.dump(dict(cast={}, beats=beats), open(pp, "w", encoding="utf8"), indent=2)
-    print("ready:", d)
+    if not os.path.exists(pp):
+        mode = getattr(a, "mode", "rule_story") or "rule_story"
+        if text:
+            raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(raw_lines) > 1 or any(re.match(r"^[A-Za-z0-9_]{1,20}\s*:\s*", ln) for ln in raw_lines):
+                sents = raw_lines
+            else:
+                sents = [s.strip() for s in re.findall(r"[^.!?]+[.!?\"]*", re.sub(r"\s+", " ", text)) if s.strip()]
+            default_set = "driveway" if mode in ("skit", "fight") else ("baseplate_night" if mode == "horror" else "baseplate")
+            beats = [dict(text=s, set=default_set, place={}, do=[]) for s in sents]
+        else:
+            beats = [dict(text="", set="driveway", dur=1.5, place={}, do=[])]
+        plan = dict(mode=mode, cast={}, beats=beats)
+        if mode == "skit":
+            plan["voices"] = {}
+        elif mode in ("fight", "phonk_sync"):
+            plan["grade"] = "anime"
+            plan["post_fx"] = []
+        elif mode == "horror":
+            plan["grade"] = "horror"
+            plan["post_fx"] = []
+        json.dump(plan, open(pp, "w", encoding="utf8"), indent=2)
+    print("ready:", d, "(mode=%s)" % getattr(a, "mode", "rule_story"))
     print("next: stage plan.json (sets, places, actions), then: python make_video.py voice", a.name,
           "   (or put your own recording at audio/vo_raw.mp3 first)")
 
@@ -70,19 +87,40 @@ def cmd_new(a):
 def make_voice(d):
     sys.path.insert(0, os.path.join(ROOT, "audio_tools"))
     import make_voice as MV
-    MV.make(d)
-    return True
+    return MV.make(d)
 
 
 def cmd_voice(a):
     d = clip_dir(a.name)
-    if not os.path.exists(os.path.join(d, "script.txt")):
-        sys.exit("no script.txt in %s yet: run  python make_video.py new %s --script your_script.txt" % (d, a.name))
+    pp = os.path.join(d, "plan.json")
+    plan = json.load(open(pp, encoding="utf-8-sig")) if os.path.exists(pp) else {}
+    mode = plan.get("mode", "rule_story")
+    sp_path = os.path.join(d, "script.txt")
+    if not os.path.exists(sp_path):
+        if mode in ("fight", "phonk_sync"):
+            open(sp_path, "w", encoding="utf8").write("")
+        else:
+            sys.exit("no script.txt in %s yet: run  python make_video.py new %s --script your_script.txt" % (d, a.name))
     have = glob.glob(os.path.join(d, "audio", "vo_raw.*"))
     if not have or a.redo:
         make_voice(d)
-    subprocess.run([sys.executable, os.path.join(B, "tools", "vo_prep.py"), d, os.path.join(d, "script.txt"),
+    subprocess.run([sys.executable, os.path.join(B, "tools", "vo_prep.py"), d, sp_path,
                     str(a.target)], check=True)
+
+
+def cmd_beats(a):
+    """Detect BPM and beat timestamps on <clip>/audio/music.* using third_party beats.py -> beats.json."""
+    d = clip_dir(a.name)
+    mus = next((f for f in sorted(glob.glob(os.path.join(d, "audio", "music.*")))), None)
+    if not mus:
+        sys.exit("no audio/music.* found in %s (add music.mp3 or music.wav first)" % d)
+    beats_py = os.path.join(ROOT, "third_party", "stylized_npr", "assets", "beats.py")
+    out = os.path.join(d, "beats.json")
+    subprocess.run([sys.executable, beats_py, "detect", mus, "--json", out], check=True)
+    data = json.load(open(out, encoding="utf8"))
+    data["music"] = os.path.basename(mus)
+    json.dump(data, open(out, "w", encoding="utf8"), indent=2)
+    print("saved -> %s (%.2f BPM, %d beats)" % (out, data["bpm"], len(data["beats"])))
 
 
 def cmd_dub(a):
@@ -140,8 +178,7 @@ def _hook_action(S, secs=1.0, fps=24):
 
 
 def cmd_check(a):
-    """Build every beat without rendering. Problems: collisions, a hook with no motion in its first second,
-    shots longer than 3 s, unknown sets."""
+    """Build every beat without rendering. Adapts strictness to plan.json['mode']."""
     d = clip_dir(a.name)
     sys.path[:0] = [os.path.join(B, "core"), os.path.join(B, "moves"), os.path.join(B, "camera")]
     import setinfo
@@ -149,13 +186,20 @@ def cmd_check(a):
     bad = 0
     sys.path.insert(0, os.path.join(B, "tools"))
     pp = os.path.join(d, "plan.json")
+    plan = json.load(open(pp, encoding="utf-8-sig")) if os.path.exists(pp) else {}
+    mode = plan.get("mode", "rule_story")
+    strict_picture = mode == "rule_story"
+    max_shot = 3.55 if mode == "horror" else (1.85 if mode in ("skit", "fight", "phonk_sync") else 3.05)
+
     if os.path.exists(pp):                  # the picture shows what the line says (user rule 2026-11-19)
-        sys.path.insert(0, os.path.join(B, "tools"))
         import picture_check
-        for i, missing, waived, warn in picture_check.check_plan(json.load(open(pp, encoding="utf8"))):
+        for i, missing, waived, warn in picture_check.check_plan(plan):
             for word, need in missing:
-                bad += 1
-                print("beat %2d PICTURE: the line says %r but the beat stages none of: %s" % (i, word, need))
+                if strict_picture:
+                    bad += 1
+                    print("beat %2d PICTURE: the line says %r but the beat stages none of: %s" % (i, word, need))
+                else:
+                    print("beat %2d picture note (%s): %r -> %s" % (i, mode, word, need))
             for word, why in waived:
                 print("beat %2d picture waiver %r: %s   <- show the user" % (i, word, why))
             for x in warn:
@@ -173,9 +217,9 @@ def cmd_check(a):
         msgs += shot_check.check(S)
         cuts = sorted([c[0] for c in S.cuts] + [S.duration])
         for c0, c1 in zip(cuts, cuts[1:]):
-            if c1 - c0 > 3.05:
-                msgs.append("shot %.1f-%.1fs is %.1fs long (max 3 s)" % (c0, c1, c1 - c0))
-        if i == 0:
+            if c1 - c0 > max_shot:
+                msgs.append("shot %.1f-%.1fs is %.1fs long (max %.1f s in %s mode)" % (c0, c1, c1 - c0, max_shot, mode))
+        if i == 0 and mode == "rule_story":
             ok, what = _hook_action(S)
             if not ok:
                 msgs.append("HOOK: nothing big happens in the first second (%s): stage this premise's own action "
@@ -184,7 +228,7 @@ def cmd_check(a):
         for m in msgs:
             print("    - " + m)
         bad += len(msgs)
-    print("\n%d problem(s)" % bad)
+    print("\n%d problem(s) (mode=%s)" % (bad, mode))
 
 
 def _render(a, extra):
@@ -216,25 +260,35 @@ def cmd_demo(a):
 
 
 def cmd_cast():
-    """Every character you can put in a video (assets/avatars_classic/<name>)."""
-    base = os.path.join(ROOT, "assets", "avatars_classic")
-    names = sorted(n for n in os.listdir(base) if os.path.exists(os.path.join(base, n, "avatar.json")))
+    """Every character you can put in a video (R6 avatars_classic + R15 avatars)."""
+    base_r6 = os.path.join(ROOT, "assets", "avatars_classic")
+    names_r6 = sorted(n for n in os.listdir(base_r6) if os.path.exists(os.path.join(base_r6, n, "avatar.json")))
     roles = {}
-    for n in names:
+    for n in names_r6:
         spec = os.path.join(ROOT, "avatars_classic", n + ".json")
         if os.path.exists(spec):
             roles[n] = json.load(open(spec, encoding="utf8")).get("role", "")
-    print("%d characters (picture of all of them: assets/cast_lineup.jpg; after adding characters: python tools/cast_picture.py):" % len(names))
-    for n in names:
+    base_r15 = os.path.join(ROOT, "assets", "avatars")
+    names_r15 = sorted(
+        n for n in os.listdir(base_r15)
+        if os.path.exists(os.path.join(base_r15, n, "avatar.json"))
+    ) if os.path.isdir(base_r15) else []
+    print("%d R6 classic characters (picture: assets/cast_lineup.jpg; update: python tools/cast_picture.py):" % len(names_r6))
+    for n in names_r6:
         print("  %-12s %s" % (n, roles.get(n, "")))
+    if names_r15:
+        print("\n%d R15 anime characters (assets/avatars/<name> -> r15_studio & bounce):" % len(names_r15))
+        for n in names_r15:
+            print("  %-12s R15 3D anime rig" % n)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["new", "voice", "check", "preview", "final", "post", "dub", "cast", "demo"])
+    ap.add_argument("cmd", choices=["new", "voice", "beats", "check", "preview", "final", "post", "dub", "cast", "demo"])
     ap.add_argument("name", nargs="?")
     ap.add_argument("--script")
     ap.add_argument("--text")
+    ap.add_argument("--mode", choices=["rule_story", "skit", "horror", "fight", "phonk_sync"], default="rule_story")
     ap.add_argument("--target", type=float, default=89.0)
     ap.add_argument("--jobs", default=None)
     ap.add_argument("--redo", action="store_true", help="voice: make a new voice even if one exists")
@@ -254,6 +308,8 @@ def main():
         cmd_new(a)
     elif a.cmd == "voice":
         cmd_voice(a)
+    elif a.cmd == "beats":
+        cmd_beats(a)
     elif a.cmd == "check":
         cmd_check(a)
     elif a.cmd == "preview":

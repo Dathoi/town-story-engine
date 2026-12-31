@@ -1,4 +1,4 @@
-﻿"""After the Blender render: burn flashes + captions, contact sheets, MP4.
+"""After the Blender render: burn flashes + captions, contact sheets, MP4.
 
 Caption look measured on the references (groceries f150, shower f60, at 540x960):
   title  white semibold (Builder Sans-like; we use Segoe UI Variable Semibold Display, tracked -3.5 %), black
@@ -44,6 +44,12 @@ STYLES = {
 WORD_FONTS = [(os.path.join(ROOT, "assets", "fonts", "Fredoka-var.ttf"), (700, 100))] + TITLE_FONTS
 STYLES["word"] = dict(fonts=WORD_FONTS, cap=34.0 / 540, base=0.61, pitch=56 / 960, stroke=5.0 / 540, track=0.0,
                       wrap=0.9, color=(255, 255, 255), pop=True)
+STYLES["word_gold"] = dict(fonts=WORD_FONTS, cap=37.0 / 540, base=0.61, pitch=58 / 960, stroke=5.4 / 540, track=0.0,
+                           wrap=0.9, color=(255, 224, 48), pop=True)
+STYLES["hook_num"] = dict(fonts=WORD_FONTS, cap=78.0 / 540, base=0.20, pitch=90 / 960, stroke=7.5 / 540, track=-0.02,
+                          wrap=0.92, color=(255, 228, 56), pop=True)
+STYLES["comic"] = dict(fonts=WORD_FONTS, cap=42.0 / 540, base=0.58, pitch=62 / 960, stroke=6.0 / 540, track=-0.01,
+                       wrap=0.9, color=(255, 68, 82), pop=True)
 _font_cache = {}
 
 
@@ -143,7 +149,7 @@ def _render(img, items, color, shadow=True):
 def _draw_caps(img, live, t, fps):
     """live: [(t0, t1, text, style)] -> draws title(s) first, then subs under the last title line."""
     last_title_base = None
-    order = {"title": 0, "big": 1, "voice": 2, "scream": 2, "sub": 3}
+    order = {"title": 0, "hook_num": 1, "big": 1, "comic": 2, "voice": 2, "scream": 2, "word": 2, "word_gold": 2, "sub": 3}
     for t0, t1, text, style in sorted(live, key=lambda c: order.get(c[3], 9)):
         style = style if style in STYLES else "title"
         st = STYLES[style]
@@ -179,20 +185,83 @@ def _flash_alpha(effects, t):
     return (a if a >= 0.02 else 0.0), col
 
 
+def _active_impact(effects, frame_idx, fps):
+    for e in effects:
+        if e.get("kind") != "impact":
+            continue
+        f0 = int(round(e["t"] * fps)) + 1
+        n = int(e.get("frames", 2))
+        if f0 <= frame_idx < f0 + n:
+            return e, frame_idx - f0
+    return None, 0
+
+
+def _active_mood(effects, t):
+    for e in effects:
+        if e.get("kind") == "mood" and e.get("t0", 0.0) <= t + 1e-6 < e.get("t1", 0.0):
+            return e.get("mood")
+    return None
+
+
+def _apply_mood_rgb(arr, mood):
+    if mood == "memory":
+        g = arr @ np.array([0.299, 0.587, 0.114], np.float32)
+        out = np.stack([g * 0.96, g * 0.97, g * 1.03], axis=-1)
+        return np.clip((out - 0.5) * 1.18 + 0.5, 0, 1)
+    if mood == "danger":
+        out = arr.copy()
+        out[..., 0] = np.clip(out[..., 0] * 1.35 + 0.08, 0, 1)
+        out[..., 1] *= 0.45
+        out[..., 2] *= 0.45
+        return out
+    if mood == "cold":
+        out = arr.copy()
+        out[..., 0] *= 0.65
+        out[..., 1] *= 0.88
+        out[..., 2] = np.clip(out[..., 2] * 1.25 + 0.05, 0, 1)
+        return out
+    if mood == "rage":
+        out = np.clip((arr - 0.5) * 1.55 + 0.5, 0, 1)
+        return out
+    return arr
+
+
+def _apply_impact_bw(img, impact_spec, offset):
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+    lum = arr @ np.array([0.299, 0.587, 0.114], np.float32)
+    thresh = float(impact_spec.get("thresh", 118))
+    invert = bool(impact_spec.get("invert", False)) or (offset % 2 == 1 and impact_spec.get("alternate", True))
+    bw = (lum >= thresh).astype(np.uint8) * 255
+    if invert:
+        bw = 255 - bw
+    rgb = np.stack([bw, bw, bw], axis=-1)
+    return Image.fromarray(rgb, mode="RGB").convert("RGBA")
+
+
 def captions(fdir, data):
-    """Burn flash effects and captions into the rendered frames (in place)."""
+    """Burn flash effects, color moods, sakuga B&W impact frames, and captions into rendered frames."""
     caps = data.get("captions") or []
-    flashes = [e for e in (data.get("effects") or []) if e.get("kind") == "flash"]
-    if not caps and not flashes:
+    effects = data.get("effects") or []
+    flashes = [e for e in effects if e.get("kind") == "flash"]
+    has_fx = bool(caps or effects)
+    if not has_fx:
         return
     fps = data["fps"]
     for f in sorted(glob.glob(os.path.join(fdir, "*.png"))):
-        t = (int(os.path.basename(f)[:-4]) - 1) / fps
+        frame_idx = int(os.path.basename(f)[:-4])
+        t = (frame_idx - 1) / fps
         live = [c for c in caps if c[0] <= t + 1e-6 < c[1]]
         fa, fcol = _flash_alpha(flashes, t)
-        if not live and fa <= 0:
+        imp, imp_off = _active_impact(effects, frame_idx, fps)
+        mood = _active_mood(effects, t)
+        if not live and fa <= 0 and imp is None and mood is None:
             continue
         img = Image.open(f).convert("RGBA")
+        if mood is not None:
+            arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+            img = Image.fromarray((_apply_mood_rgb(arr, mood) * 255 + 0.5).astype(np.uint8), mode="RGB").convert("RGBA")
+        if imp is not None:
+            img = _apply_impact_bw(img, imp, imp_off)
         if fa > 0:
             img = Image.blend(img, Image.new("RGBA", img.size, fcol + (255,)), min(1.0, fa))
         if live:
