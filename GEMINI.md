@@ -1,4 +1,4 @@
-﻿# Town Story Engine: read this first
+# Town Story Engine: read this first
 
 This folder makes vertical "In this town..." Roblox-style story Shorts (about 30-150 s): blocky characters in real
 Roblox clothing, bouncy animation, a cut every second or two, one-word captions and a narrator. Blender draws the
@@ -41,6 +41,18 @@ python make_video.py preview <name>                  quick low-res render + cont
 python make_video.py final <name>                    full 1080x1920 -> bounce/clips/<name>/out.mp4
 python new_character.py ...                          make a character (see CHARACTERS.md)
 ```
+
+## Antigravity Cloud Setup
+
+On a fresh Ubuntu Antigravity workspace, run the one-command setup script:
+
+```bash
+bash scripts/setup_cloud.sh
+```
+
+This installs FFmpeg and headless graphics libraries, downloads **Blender 4.2.23 LTS** to `~/.local/blender/blender` (do not use Ubuntu `apt`, which only has 4.0.2; this engine needs 4.2+), installs `requirements.txt`, updates `settings.json` with the Blender path (without touching `keys.env` secrets), and runs `setup_check.py` and `make_video.py cast`.
+
+Keep JSON files under `avatars/` and `avatars_classic/` (and `settings*.json`) saved as **UTF-8 without BOM** so Python's standard `json` reader can load them cleanly.
 
 ## Rules for every video (the house style)
 
